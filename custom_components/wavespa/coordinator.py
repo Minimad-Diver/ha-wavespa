@@ -1,17 +1,35 @@
 """Data update coordinator for the Wavespa API."""
 
-import asyncio
 from datetime import timedelta
 from logging import getLogger
-from time import time
+from time import monotonic, time
 from typing import Any
 
+from aiohttp import ClientError
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .wavespa.api import WavespaApi, WavespaApiResults, WavespaAuthException
+from .const import (
+    CONF_API_ROOT,
+    CONF_UID,
+    CONF_USER_TOKEN,
+    CONF_USER_TOKEN_EXPIRY,
+    DOMAIN,
+)
+from .wavespa.api import (
+    WavespaApi,
+    WavespaApiResults,
+    WavespaAuthException,
+    WavespaException,
+    WavespaTokenInvalidException,
+)
+from .wavespa.model import WavespaDevice
 from .wavespa.websocket import GizwitsWebSocket
 
 _LOGGER = getLogger(__name__)
@@ -25,9 +43,60 @@ type WavespaConfigEntry = ConfigEntry["WavespaUpdateCoordinator"]
 _POLL_INTERVAL = timedelta(seconds=30)
 _WEBSOCKET_POLL_INTERVAL = timedelta(seconds=300)
 
+# Log in again this long before the stored token's expiry, so a long-running
+# instance never actually presents an expired token. Setup refreshes much
+# earlier (30 days); this only matters when Home Assistant runs for longer
+# than that without a restart.
+_TOKEN_REFRESH_MARGIN_SECONDS = 24 * 60 * 60
+
+# Minimum gap between token refreshes triggered by the WebSocket refusing to
+# log in. Gizwits rate-limits logins, and a refusal that a new token does not
+# cure must not turn into a login every few minutes.
+_WEBSOCKET_TOKEN_REFRESH_SECONDS = 60 * 60
+
+
+def _registry_fields(device: WavespaDevice) -> dict[str, str]:
+    """Return the device registry fields that come from the bindings response.
+
+    Firmware and hardware versions belong on the device page rather than as
+    separate diagnostic sensors; the bindings response already carries them.
+    """
+    return {
+        "name": device.alias,
+        "model": device.device_type.value,
+        "sw_version": (
+            f"MCU {device.mcu_soft_version} / Wi-Fi {device.wifi_soft_version}"
+        ),
+        "hw_version": (
+            f"MCU {device.mcu_hard_version} / Wi-Fi {device.wifi_hard_version}"
+        ),
+    }
+
+
+def device_info_for(device_id: str, device: WavespaDevice | None) -> DeviceInfo:
+    """Build the device registry entry for a spa.
+
+    Shared by the entities, which register the device, and the coordinator,
+    which keeps firmware versions current afterwards: Home Assistant only reads
+    an entity's device info when the entity is added.
+    """
+    info = DeviceInfo(
+        identifiers={(DOMAIN, device_id)},
+        manufacturer="Wavespa",
+    )
+    if device is not None:
+        fields = _registry_fields(device)
+        info["name"] = fields["name"]
+        info["model"] = fields["model"]
+        info["sw_version"] = fields["sw_version"]
+        info["hw_version"] = fields["hw_version"]
+    return info
+
 
 class WavespaUpdateCoordinator(DataUpdateCoordinator[WavespaApiResults]):
     """Update coordinator that polls the device status for all devices in an account."""
+
+    config_entry: WavespaConfigEntry
 
     def __init__(
         self, hass: HomeAssistant, config_entry: WavespaConfigEntry, api: WavespaApi
@@ -49,33 +118,136 @@ class WavespaUpdateCoordinator(DataUpdateCoordinator[WavespaApiResults]):
         # Set by async_setup_entry once the client is built; None when no
         # UID is stored or the account has no devices to subscribe to.
         self.websocket: GizwitsWebSocket | None = None
+        # Monotonic time of the last WebSocket-triggered token refresh.
+        self._last_ws_token_refresh: float | None = None
 
     ## fix from https://github.com/cdpuk/ha-bestway/issues/86
     async def _async_update_data(self) -> WavespaApiResults:
         """Fetch data from API endpoint.
 
-        This is the place to pre-process the data to lookup tables
-        so entities can quickly look up their data.
+        No overall timeout wraps this: every request already carries its own,
+        and an outer one only let a slow bindings call eat into the budget of
+        the status fetch after it.
         """
         try:
-            async with asyncio.timeout(10):
-                try:
-                    await self.api.refresh_bindings()
-                except WavespaAuthException:
-                    # An expired or revoked token won't fix itself, so this
-                    # one isn't swallowed with the rest.
-                    raise
-                except Exception as ex:  # pylint: disable=broad-except
-                    # A failed device-list refresh shouldn't block the status
-                    # fetch below, which can still serve the known devices.
-                    _LOGGER.warning("Failed to refresh device list: %s", ex)
+            if self._token_expiring():
+                _LOGGER.debug("Access token close to expiry, logging in again")
+                await self.async_refresh_token()
 
-                return await self.api.fetch_data()
+            try:
+                return await self._async_fetch()
+            except WavespaTokenInvalidException:
+                # The token expired or was revoked, but the stored password
+                # may well still be good. Only when logging in again fails is
+                # it worth asking the user for anything.
+                _LOGGER.info("Access token was rejected, logging in again")
+                await self.async_refresh_token()
+                return await self._async_fetch()
         except WavespaAuthException as ex:
             # Raising this is what starts HA's reauth flow. Letting it escape
             # as a generic error would become UpdateFailed instead, leaving
             # the user with permanently unavailable entities and no prompt.
-            raise ConfigEntryAuthFailed from ex
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN, translation_key="auth_failed"
+            ) from ex
+        except (
+            WavespaException,
+            ClientError,
+            TimeoutError,
+            KeyError,
+            ValueError,
+        ) as ex:
+            # Expected failures: the cloud being unreachable, a spa offline,
+            # or a malformed response. Raising UpdateFailed logs one line and
+            # marks entities unavailable, rather than the full traceback the
+            # coordinator prints for an unexpected exception.
+            raise UpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key="update_failed",
+                translation_placeholders={"error": str(ex) or type(ex).__name__},
+            ) from ex
+
+    async def _async_fetch(self) -> WavespaApiResults:
+        """Refresh the device list, then fetch every device's status."""
+        try:
+            await self.api.refresh_bindings()
+        except WavespaAuthException:
+            # An expired or revoked token won't fix itself, so this
+            # one isn't swallowed with the rest.
+            raise
+        except Exception as ex:  # pylint: disable=broad-except
+            # A failed device-list refresh shouldn't block the status
+            # fetch below, which can still serve the known devices.
+            _LOGGER.warning("Failed to refresh device list: %s", ex)
+        else:
+            self._async_sync_device_registry()
+
+        return await self.api.fetch_data()
+
+    def _token_expiring(self) -> bool:
+        """Return True if the stored token is within the refresh margin."""
+        expiry = self.config_entry.data.get(CONF_USER_TOKEN_EXPIRY)
+        if not isinstance(expiry, int) or expiry <= 0:
+            # Unknown expiry: rely on the server rejecting it instead.
+            return False
+        return time() + _TOKEN_REFRESH_MARGIN_SECONDS >= expiry
+
+    async def async_refresh_token(self) -> None:
+        """Log in with the stored credentials and adopt the new token.
+
+        The new token is persisted so the next startup reuses it, and handed
+        to the WebSocket client for its next connection. Updating the entry
+        does not reload it: the integration has no update listener.
+
+        Raises WavespaAuthException if the stored credentials are refused.
+        """
+        entry = self.config_entry
+        token = await WavespaApi.get_user_token(
+            async_get_clientsession(self.hass),
+            entry.data[CONF_USERNAME],
+            entry.data[CONF_PASSWORD],
+            entry.data[CONF_API_ROOT],
+        )
+
+        self.api.set_user_token(token.user_token)
+        if self.websocket is not None:
+            self.websocket.update_token(token.user_token)
+
+        self.hass.config_entries.async_update_entry(
+            entry,
+            data={
+                **entry.data,
+                CONF_USER_TOKEN: token.user_token,
+                CONF_USER_TOKEN_EXPIRY: token.expiry,
+                CONF_UID: token.user_id,
+            },
+        )
+
+    @callback
+    def _async_sync_device_registry(self) -> None:
+        """Push changed names and firmware versions into the device registry.
+
+        Entities only supply device info when they are added, so without this
+        a firmware update would not show on the device page until a reload.
+        """
+        registry = dr.async_get(self.hass)
+        for device_id, device in self.api.devices.items():
+            registry_entry = registry.async_get_device(
+                identifiers={(DOMAIN, device_id)}
+            )
+            if registry_entry is None:
+                continue
+
+            # The registry compares these against what it holds and writes
+            # nothing when they all match, so this is cheap on every poll.
+            fields = _registry_fields(device)
+            registry.async_update_device(
+                registry_entry.id,
+                name=fields["name"],
+                model=fields["model"],
+                sw_version=fields["sw_version"],
+                hw_version=fields["hw_version"],
+            )
 
     def handle_websocket_update(self, device_id: str, attrs: dict[str, Any]) -> None:
         """Handle real-time device update from WebSocket.
@@ -141,6 +313,41 @@ class WavespaUpdateCoordinator(DataUpdateCoordinator[WavespaApiResults]):
             "Device %s reported %s", device_id, "online" if is_online else "offline"
         )
         self.async_set_updated_data(self.api.cached_results())
+
+    @callback
+    def handle_websocket_login_failed(self) -> None:
+        """Get a fresh token after the WebSocket repeatedly refuses to log in.
+
+        The REST side recovers from an expired token on its next poll, but the
+        WebSocket would otherwise keep retrying with the token it was given at
+        setup. Throttled, because a refusal a new token doesn't cure must not
+        become a login attempt every few minutes against a rate-limited API.
+        """
+        now = monotonic()
+        if (
+            self._last_ws_token_refresh is not None
+            and now - self._last_ws_token_refresh < _WEBSOCKET_TOKEN_REFRESH_SECONDS
+        ):
+            _LOGGER.debug("WebSocket login refused again; token refreshed recently")
+            return
+
+        self._last_ws_token_refresh = now
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self._async_refresh_token_for_websocket(),
+            f"{DOMAIN}-{self.config_entry.entry_id}-websocket-token",
+        )
+
+    async def _async_refresh_token_for_websocket(self) -> None:
+        """Refresh the token, prompting for reauth if the password is refused."""
+        try:
+            await self.async_refresh_token()
+        except WavespaAuthException:
+            self.config_entry.async_start_reauth(self.hass)
+        except Exception as ex:  # pylint: disable=broad-except
+            _LOGGER.warning("Failed to refresh token for the WebSocket: %s", ex)
+        else:
+            _LOGGER.info("Refreshed access token after WebSocket login refusals")
 
     def handle_websocket_disconnect(self) -> None:
         """Handle WebSocket disconnection.

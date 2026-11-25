@@ -290,8 +290,14 @@ class TestServiceCallFailures:
 
         switch = self._make_switch(AsyncMock(side_effect=WavespaException("boom")))
 
-        with pytest.raises(HomeAssistantError, match="Failed to turn on"):
+        with pytest.raises(HomeAssistantError) as excinfo:
             await switch.async_turn_on()
+
+        # Translated, so the UI shows a localised message rather than a string
+        # built in code.
+        assert excinfo.value.translation_domain == "wavespa"
+        assert excinfo.value.translation_key == "switch_on_failed"
+        assert excinfo.value.translation_placeholders["error"] == "boom"
 
     async def test_switch_failure_clears_optimistic_state(self):
         """A command that demonstrably failed must not keep showing as applied."""
@@ -318,10 +324,13 @@ class TestServiceCallFailures:
         )
         thermostat = WaveSpaThermostat(coordinator, MagicMock(), "test_device")
 
-        with pytest.raises(HomeAssistantError, match="Failed to set the heating mode"):
-            from homeassistant.components.climate.const import HVACMode
+        from homeassistant.components.climate import HVACMode
 
+        with pytest.raises(HomeAssistantError) as excinfo:
             await thermostat.async_set_hvac_mode(HVACMode.HEAT)
+
+        assert excinfo.value.translation_key == "set_hvac_mode_failed"
+        assert excinfo.value.translation_placeholders == {"error": "device offline"}
 
     async def test_climate_set_temperature_failure_raises(self):
         from homeassistant.const import ATTR_TEMPERATURE
@@ -337,10 +346,10 @@ class TestServiceCallFailures:
         )
         thermostat = WaveSpaThermostat(coordinator, MagicMock(), "test_device")
 
-        with pytest.raises(
-            HomeAssistantError, match="Failed to set the target temperature"
-        ):
+        with pytest.raises(HomeAssistantError) as excinfo:
             await thermostat.async_set_temperature(**{ATTR_TEMPERATURE: 38})
+
+        assert excinfo.value.translation_key == "set_temperature_failed"
 
 
 class TestOptimisticExpiry:

@@ -15,8 +15,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .coordinator import WavespaConfigEntry, WavespaUpdateCoordinator
-from .entity import WavespaEntity
-from .wavespa.model import WavespaDeviceType
+from .entity import WavespaEntity, async_add_device_entities
+from .wavespa.model import WavespaDevice
 
 _SPA_CONNECTIVITY_SENSOR_DESCRIPTION = BinarySensorEntityDescription(
     key="spa_connected",
@@ -58,31 +58,26 @@ async def async_setup_entry(
 ) -> None:
     """Set up binary sensor entities."""
     coordinator = config_entry.runtime_data
-    entities: list[WavespaEntity] = []
 
-    for device_id, device in coordinator.api.devices.items():
-        if device.device_type in [
-            WavespaDeviceType.WAVESPA_EU,
-            WavespaDeviceType.WAVESPA_US,
-        ]:
-            entities.extend(
-                [
-                    DeviceConnectivitySensor(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                        _SPA_CONNECTIVITY_SENSOR_DESCRIPTION,
-                    ),
-                    DeviceAlertsSensor(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                        _SPA_ALERTS_SENSOR_DESCRIPTION,
-                    ),
-                ]
-            )
+    def build(device_id: str, device: WavespaDevice) -> list[WavespaEntity]:
+        if not device.is_supported_spa:
+            return []
+        return [
+            DeviceConnectivitySensor(
+                coordinator,
+                config_entry,
+                device_id,
+                _SPA_CONNECTIVITY_SENSOR_DESCRIPTION,
+            ),
+            DeviceAlertsSensor(
+                coordinator,
+                config_entry,
+                device_id,
+                _SPA_ALERTS_SENSOR_DESCRIPTION,
+            ),
+        ]
 
-    async_add_entities(entities)
+    async_add_device_entities(config_entry, async_add_entities, build)
 
 
 class DeviceConnectivitySensor(WavespaEntity, BinarySensorEntity):

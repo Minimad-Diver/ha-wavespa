@@ -2,13 +2,52 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
+
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.core import callback
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .coordinator import WavespaUpdateCoordinator
+from .coordinator import WavespaConfigEntry, WavespaUpdateCoordinator, device_info_for
 from .wavespa.model import WavespaDevice, WavespaDeviceStatus
-from .const import DOMAIN
+
+
+@callback
+def async_add_device_entities(
+    config_entry: WavespaConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+    build: Callable[[str, WavespaDevice], Iterable[Entity]],
+) -> None:
+    """Add a platform's entities for every spa, including ones bound later.
+
+    Each platform supplies `build`, which returns the entities for one spa.
+    It runs now for the spas already known, and again whenever a coordinator
+    update brings a newly bound spa, so adding a spa to the account no longer
+    needs the integration to be reloaded.
+    """
+    coordinator = config_entry.runtime_data
+    known: set[str] = set()
+
+    @callback
+    def _async_add_new_devices() -> None:
+        devices = coordinator.api.devices
+        new_ids = [device_id for device_id in devices if device_id not in known]
+        if not new_ids:
+            return
+
+        known.update(new_ids)
+        entities = [
+            entity
+            for device_id in new_ids
+            for entity in build(device_id, devices[device_id])
+        ]
+        if entities:
+            async_add_entities(entities)
+
+    _async_add_new_devices()
+    config_entry.async_on_unload(coordinator.async_add_listener(_async_add_new_devices))
 
 
 class WavespaEntity(CoordinatorEntity[WavespaUpdateCoordinator]):
@@ -29,39 +68,12 @@ class WavespaEntity(CoordinatorEntity[WavespaUpdateCoordinator]):
         super().__init__(coordinator)
         self.config_entry = config_entry
         self.device_id = device_id
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Device information for the spa providing this entity."""
-
-        # Looked up with .get() rather than indexing. refresh_bindings replaces
-        # the device map wholesale, so a response that omits this device would
-        # otherwise raise from a property the entity registry reads routinely -
-        # noisier than the entity simply going unavailable, which `available`
-        # already handles.
-        device_info = self.wavespa_device
-
-        info = DeviceInfo(
-            identifiers={(DOMAIN, self.device_id)},
-            manufacturer="Wavespa",
+        # Home Assistant reads device info once, when the entity is added, so
+        # it is set here rather than computed on access. The coordinator keeps
+        # names and firmware versions current in the registry afterwards.
+        self._attr_device_info = device_info_for(
+            device_id, coordinator.api.devices.get(device_id)
         )
-        if device_info is None:
-            return info
-
-        info["name"] = device_info.alias
-        info["model"] = device_info.device_type.value
-        # Firmware and hardware versions belong on the device page rather than
-        # only as separate diagnostic sensors; the bindings response already
-        # carries them.
-        info["sw_version"] = (
-            f"MCU {device_info.mcu_soft_version} / "
-            f"Wi-Fi {device_info.wifi_soft_version}"
-        )
-        info["hw_version"] = (
-            f"MCU {device_info.mcu_hard_version} / "
-            f"Wi-Fi {device_info.wifi_hard_version}"
-        )
-        return info
 
     @property
     def wavespa_device(self) -> WavespaDevice | None:

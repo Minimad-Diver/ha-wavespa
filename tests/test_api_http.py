@@ -44,11 +44,24 @@ def _response(
     return response
 
 
+def _request(response: MagicMock) -> MagicMock:
+    """Stand in for session.get/post, which return an async context manager.
+
+    The API enters the request with `async with` so the connection is released
+    even when a status check raises before the body is read; a plain
+    AsyncMock would not support that.
+    """
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=response)
+    context.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=context)
+
+
 def _api(response: MagicMock) -> WavespaApi:
     """Build an API whose session returns the given response."""
     session = MagicMock()
-    session.get = AsyncMock(return_value=response)
-    session.post = AsyncMock(return_value=response)
+    session.get = _request(response)
+    session.post = _request(response)
     return WavespaApi(session=session, user_token="tok3n", api_root="http://api")
 
 
@@ -171,15 +184,27 @@ class TestRequests:
         assert headers["X-Gizwits-User-token"] == "tok3n"
 
 
+class TestResponseRelease:
+    """The connection goes back to the pool even when a request fails."""
+
+    async def test_error_response_is_released(self) -> None:
+        response = _response(ok=False, json_body={"error_code": 9004})
+        api = _api(response)
+
+        with pytest.raises(WavespaTokenInvalidException):
+            await api._do_get("http://api/app/bindings")
+
+        context = _session(api).get.return_value
+        context.__aexit__.assert_awaited_once()
+
+
 class TestGetUserToken:
     """Login, the one call made before an API instance exists."""
 
     async def test_returns_the_token(self) -> None:
         session = MagicMock()
-        session.post = AsyncMock(
-            return_value=_response(
-                json_body={"uid": "uid-1", "token": "tok", "expire_at": 42}
-            )
+        session.post = _request(
+            _response(json_body={"uid": "uid-1", "token": "tok", "expire_at": 42})
         )
 
         token = await WavespaApi.get_user_token(
@@ -195,9 +220,7 @@ class TestGetUserToken:
 
     async def test_bad_password_raises(self) -> None:
         session = MagicMock()
-        session.post = AsyncMock(
-            return_value=_response(ok=False, json_body={"error_code": 9020})
-        )
+        session.post = _request(_response(ok=False, json_body={"error_code": 9020}))
 
         with pytest.raises(WavespaIncorrectPasswordException):
             await WavespaApi.get_user_token(session, "user", "wrong", "http://api")
@@ -252,7 +275,7 @@ class TestRefreshBindings:
         api = _api(_response(json_body={"devices": [dict(self._BINDING)]}))
         await api.refresh_bindings()
 
-        _session(api).get = AsyncMock(return_value=_response(json_body={"devices": []}))
+        _session(api).get = _request(_response(json_body={"devices": []}))
         await api.refresh_bindings()
 
         assert api.devices == {}

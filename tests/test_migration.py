@@ -10,12 +10,11 @@ from unittest.mock import patch
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.wavespa import async_migrate_entry
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from custom_components.wavespa.const import (
     CONF_API_ROOT,
     CONF_API_ROOT_EU,
     CONF_API_ROOT_US,
-    CONF_PASSWORD,
-    CONF_USERNAME,
     CONFIG_VERSION,
     DOMAIN,
 )

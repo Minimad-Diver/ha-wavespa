@@ -8,5 +8,3 @@
 # two different Home Assistant pins cannot be resolved.
 pytest-homeassistant-custom-component==0.13.355
 
-# Matches the pin in manifest.json, so tests exercise the version users get.
-websockets==17.0.1

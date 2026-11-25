@@ -7,11 +7,10 @@ attrs survive verbatim while credentials and identifiers do not.
 from typing import Any
 from unittest.mock import MagicMock
 
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from custom_components.wavespa.const import (
-    CONF_PASSWORD,
     CONF_UID,
     CONF_USER_TOKEN,
-    CONF_USERNAME,
 )
 from custom_components.wavespa.diagnostics import (
     async_get_config_entry_diagnostics,

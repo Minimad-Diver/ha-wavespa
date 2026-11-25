@@ -1,13 +1,13 @@
 """Gizwits WebSocket client for real-time device updates."""
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 import json
 from logging import getLogger
-from collections.abc import Callable
 from typing import Any
 
-import websockets
+from aiohttp import ClientSession, ClientWebSocketResponse, WSMsgType
 
 from ..const import GIZWITS_APP_ID
 
@@ -23,6 +23,21 @@ _RECONNECT_DELAYS = [3, 6, 12, 24, 48, 60]
 # meant any hiccup put the ping late and risked a server-side disconnect.
 _HEARTBEAT_INTERVAL_SECONDS = 180
 _HEARTBEAT_PING_SECONDS = _HEARTBEAT_INTERVAL_SECONDS // 2
+
+# Protocol-level ping/pong, handled by aiohttp. aiohttp closes the socket if a
+# pong does not arrive within half this interval, which is what detects a
+# half-open connection the application heartbeat alone would not notice.
+_WS_HEARTBEAT_SECONDS = 30
+
+# How long to allow for the TCP/TLS handshake and for the login response.
+_CONNECT_TIMEOUT_SECONDS = 10
+_LOGIN_TIMEOUT_SECONDS = 10
+
+# Consecutive login refusals before telling the coordinator. A single refusal
+# can be a server blip; a run of them usually means the token is no longer
+# accepted. Kept above one because the coordinator's response is a fresh REST
+# login, and Gizwits rate-limits logins aggressively.
+_LOGIN_FAILURES_BEFORE_CALLBACK = 3
 
 
 def _mask(device_id: str | None) -> str:
@@ -43,6 +58,10 @@ class GizwitsWebSocketException(Exception):
     """Base exception for WebSocket operations."""
 
 
+class GizwitsWebSocketAuthException(GizwitsWebSocketException):
+    """The server refused the login, typically because of the token."""
+
+
 class GizwitsWebSocket:
     """Gizwits WebSocket client for real-time device updates.
 
@@ -56,6 +75,7 @@ class GizwitsWebSocket:
 
     def __init__(
         self,
+        session: ClientSession,
         uid: str,
         token: str,
         ws_host: str,
@@ -64,10 +84,13 @@ class GizwitsWebSocket:
         disconnect_callback: Callable[[], None] | None = None,
         connect_callback: Callable[[], None] | None = None,
         online_status_callback: Callable[[str, bool], None] | None = None,
+        login_failed_callback: Callable[[], None] | None = None,
     ) -> None:
         """Initialize WebSocket client.
 
         Args:
+            session: Home Assistant's shared aiohttp session, which already
+                carries the SSL context, so no extra dependency is needed
             uid: User ID from Gizwits login API
             token: User token from Gizwits login API
             ws_host: WebSocket hostname (from device bindings response)
@@ -78,7 +101,10 @@ class GizwitsWebSocket:
                 every successful reconnect (optional)
             online_status_callback: Called with (device_id, is_online) when the
                 server reports a device going on or offline (optional)
+            login_failed_callback: Called after repeated login refusals, so
+                the owner can obtain a fresh token (optional)
         """
+        self._session = session
         self._uid = uid
         self._token = token
         self._ws_url = f"wss://{ws_host}:{ws_port}/ws/app/v1"
@@ -86,13 +112,25 @@ class GizwitsWebSocket:
         self._disconnect_callback = disconnect_callback
         self._connect_callback = connect_callback
         self._online_status_callback = online_status_callback
+        self._login_failed_callback = login_failed_callback
 
-        self._websocket: Any = None
+        self._websocket: ClientWebSocketResponse | None = None
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._close_event = asyncio.Event()
         self._connected = False
         self._authenticated = False
         self._reconnect_count = 0
+        self._login_failures = 0
+
+    def update_token(self, token: str) -> None:
+        """Use a new token from the next connection attempt onwards.
+
+        The live connection is left alone: the server authenticated it at
+        login, and dropping it would only cost a reconnect. If the server does
+        close it because the old token expired, the reconnect logs in with
+        this one.
+        """
+        self._token = token
 
     async def async_run(self) -> None:
         """Keep a WebSocket connection alive until disconnect() is called.
@@ -113,8 +151,12 @@ class GizwitsWebSocket:
                 await self.connect()
                 was_connected = True
                 self._reconnect_count = 0
+                self._login_failures = 0
                 self._notify_connected()
                 await self._listen_loop()
+            except GizwitsWebSocketAuthException as ex:
+                _LOGGER.warning("WebSocket login refused: %s", ex)
+                self._record_login_failure()
             except Exception as ex:  # pylint: disable=broad-except
                 _LOGGER.warning("WebSocket connection attempt failed: %s", ex)
             finally:
@@ -148,19 +190,12 @@ class GizwitsWebSocket:
 
         _LOGGER.debug("Connecting to Gizwits WebSocket: %s", self._ws_url)
 
-        # Use Home Assistant's pre-cached SSL context (avoids blocking warnings)
-        # Import here to avoid circular dependency
-        from homeassistant.util import ssl as ssl_util
-
-        ssl_context = ssl_util.get_default_context()
-
-        # Connect with SSL (Gizwits requires secure connection)
-        websocket = await websockets.connect(
-            self._ws_url,
-            ssl=ssl_context,
-            ping_interval=30,  # Keep connection alive
-            ping_timeout=10,
-        )
+        # Home Assistant's shared session already uses its pre-built SSL
+        # context, so there is no blocking certificate load here.
+        async with asyncio.timeout(_CONNECT_TIMEOUT_SECONDS):
+            websocket = await self._session.ws_connect(
+                self._ws_url, heartbeat=_WS_HEARTBEAT_SECONDS
+            )
         self._websocket = websocket
 
         _LOGGER.debug("WebSocket connected, sending login")
@@ -169,9 +204,13 @@ class GizwitsWebSocket:
         await self._send_login()
 
         # Wait for login response with timeout
-        response = await asyncio.wait_for(websocket.recv(), timeout=10)
+        message = await websocket.receive(timeout=_LOGIN_TIMEOUT_SECONDS)
+        if message.type is not WSMsgType.TEXT:
+            raise GizwitsWebSocketException(
+                f"Expected a login response, got a {message.type.name} frame"
+            )
 
-        data = json.loads(response)
+        data = json.loads(message.data)
         if data.get("cmd") != "login_res":
             raise GizwitsWebSocketException(
                 f"Expected login_res, got: {data.get('cmd')}"
@@ -179,14 +218,16 @@ class GizwitsWebSocket:
 
         if not data.get("data", {}).get("success"):
             error_msg = data.get("data", {}).get("msg", "Unknown error")
-            raise GizwitsWebSocketException(f"Login failed: {error_msg}")
+            raise GizwitsWebSocketAuthException(f"Login failed: {error_msg}")
 
         self._authenticated = True
         self._connected = True
 
         _LOGGER.debug("WebSocket authenticated successfully")
 
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        self._heartbeat_task = asyncio.create_task(
+            self._heartbeat_loop(), name="wavespa-websocket-heartbeat"
+        )
 
     async def disconnect(self) -> None:
         """Stop the supervisor and close the connection.
@@ -251,6 +292,21 @@ class GizwitsWebSocket:
         self._reconnect_count += 1
         return delay
 
+    def _record_login_failure(self) -> None:
+        """Count a login refusal, notifying the owner after a run of them."""
+        self._login_failures += 1
+        if self._login_failures < _LOGIN_FAILURES_BEFORE_CALLBACK:
+            return
+
+        self._login_failures = 0
+        if self._login_failed_callback is None:
+            return
+
+        try:
+            self._login_failed_callback()
+        except Exception as ex:  # pylint: disable=broad-except
+            _LOGGER.error("Error in login failed callback: %s", ex)
+
     def _notify_connected(self) -> None:
         """Tell the coordinator the real-time feed is live.
 
@@ -296,7 +352,7 @@ class GizwitsWebSocket:
         }
 
         if self._websocket is not None:
-            await self._websocket.send(json.dumps(login_msg))
+            await self._websocket.send_str(json.dumps(login_msg))
             _LOGGER.debug("Login message sent")
 
     async def _heartbeat_loop(self) -> None:
@@ -312,7 +368,7 @@ class GizwitsWebSocket:
 
                 if self._connected and self._websocket is not None:
                     # Send application-level ping
-                    await self._websocket.send(json.dumps({"cmd": "ping"}))
+                    await self._websocket.send_str(json.dumps({"cmd": "ping"}))
                     _LOGGER.debug("Heartbeat ping sent")
 
             except asyncio.CancelledError:
@@ -326,47 +382,54 @@ class GizwitsWebSocket:
         """Listen for incoming WebSocket messages until the connection drops.
 
         Returns once the connection closes for any reason; deciding whether to
-        reconnect is the supervisor's job, not this loop's.
+        reconnect is the supervisor's job, not this loop's. aiohttp ends the
+        iteration itself on a close frame, so only errors need handling here.
         """
-        if self._websocket is None:
+        websocket = self._websocket
+        if websocket is None:
             return
 
+        async for message in websocket:
+            if message.type is WSMsgType.TEXT:
+                self._handle_message(message.data)
+            elif message.type is WSMsgType.ERROR:
+                _LOGGER.error("WebSocket listen error: %s", websocket.exception())
+                return
+
+        if not self._close_event.is_set():
+            _LOGGER.warning(
+                "WebSocket connection closed unexpectedly (code %s)",
+                websocket.close_code,
+            )
+
+    def _handle_message(self, raw: str) -> None:
+        """Decode and dispatch a single text frame."""
         try:
-            async for message in self._websocket:
-                try:
-                    data = json.loads(message)
-                    cmd = data.get("cmd")
+            data = json.loads(raw)
+            cmd = data.get("cmd")
 
-                    _LOGGER.debug("Received message: cmd=%s", cmd)
+            _LOGGER.debug("Received message: cmd=%s", cmd)
 
-                    if cmd == "s2c_noti":
-                        # Device status update notification
-                        self._handle_device_update(data)
+            if cmd == "s2c_noti":
+                # Device status update notification
+                self._handle_device_update(data)
 
-                    elif cmd == "s2c_online_status":
-                        # Device online/offline notification
-                        self._handle_online_status(data)
+            elif cmd == "s2c_online_status":
+                # Device online/offline notification
+                self._handle_online_status(data)
 
-                    elif cmd == "s2c_invalid_msg":
-                        # Invalid message error from server
-                        _LOGGER.warning("Server reported invalid message: %s", data)
+            elif cmd == "s2c_invalid_msg":
+                # Invalid message error from server
+                _LOGGER.warning("Server reported invalid message: %s", data)
 
-                    elif cmd == "pong":
-                        # Heartbeat response
-                        _LOGGER.debug("Heartbeat pong received")
+            elif cmd == "pong":
+                # Heartbeat response
+                _LOGGER.debug("Heartbeat pong received")
 
-                except json.JSONDecodeError:
-                    _LOGGER.error("Failed to decode WebSocket message")
-                except Exception as ex:
-                    _LOGGER.error("Error processing WebSocket message: %s", ex)
-
-        except websockets.exceptions.ConnectionClosed:
-            _LOGGER.warning("WebSocket connection closed unexpectedly")
-        except asyncio.CancelledError:
-            _LOGGER.debug("WebSocket listen loop cancelled")
-            raise
+        except json.JSONDecodeError:
+            _LOGGER.error("Failed to decode WebSocket message")
         except Exception as ex:  # pylint: disable=broad-except
-            _LOGGER.error("WebSocket listen error: %s", ex)
+            _LOGGER.error("Error processing WebSocket message: %s", ex)
 
     def _handle_online_status(self, data: dict[str, Any]) -> None:
         """Process an s2c_online_status notification.

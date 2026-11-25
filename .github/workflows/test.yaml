@@ -27,10 +27,10 @@ jobs:
             phacc: ""
     steps:
       - name: Check out code from GitHub
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
           cache: pip
@@ -43,8 +43,7 @@ jobs:
         run: |
           if [ -n "${{ matrix.phacc }}" ]; then
             python3 -m pip install \
-              "pytest-homeassistant-custom-component==${{ matrix.phacc }}" \
-              "websockets==17.0.1"
+              "pytest-homeassistant-custom-component==${{ matrix.phacc }}"
           else
             python3 -m pip install -r requirements_test.txt
           fi

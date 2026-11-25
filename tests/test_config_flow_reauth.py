@@ -16,23 +16,22 @@ longer owns them.
 
 import threading
 from collections.abc import Generator
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from aiohttp import ClientConnectionError
+from aiohttp import ClientConnectionError, ClientResponseError
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from custom_components.wavespa.const import (
     CONF_API_ROOT,
     CONF_API_ROOT_EU,
     CONF_API_ROOT_US,
-    CONF_PASSWORD,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
-    CONF_USERNAME,
     DOMAIN,
 )
 from custom_components.wavespa.wavespa.api import (
@@ -57,7 +56,14 @@ _ERROR_CASES = [
     (WavespaIncorrectPasswordException(), "incorrect_password"),
     (WavespaUserDoesNotExistException(), "user_does_not_exist"),
     (ClientConnectionError("unreachable"), "cannot_connect"),
-    (Exception("something else"), "unknown_connection_error"),
+    # A timeout and an HTTP error status are both "couldn't reach the
+    # service" to the user; they previously fell through to "unknown".
+    (TimeoutError(), "cannot_connect"),
+    (
+        ClientResponseError(MagicMock(), (), status=503, message="Unavailable"),
+        "cannot_connect",
+    ),
+    (Exception("something else"), "unknown"),
 ]
 
 

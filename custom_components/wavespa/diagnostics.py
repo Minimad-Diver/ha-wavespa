@@ -13,7 +13,9 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_PASSWORD, CONF_UID, CONF_USER_TOKEN, CONF_USERNAME
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+
+from .const import CONF_UID, CONF_USER_TOKEN
 from .coordinator import WavespaConfigEntry
 
 # Credentials and account identifiers. The device attrs themselves carry no
