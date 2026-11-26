@@ -93,6 +93,22 @@ def device_info_for(device_id: str, device: WavespaDevice | None) -> DeviceInfo:
     return info
 
 
+def _async_get_spa_device(
+    registry: dr.DeviceRegistry, device_id: str, config_entry_id: str
+) -> dr.DeviceEntry | None:
+    """Return this config entry's registry device for a spa, if registered.
+
+    Newer Home Assistant releases (2026.10 at the latest) deprecate
+    async_get_device, since identifiers are no longer unique across config
+    entries, in favour of a lookup scoped to one entry. Older releases, back to
+    the 2025.11 minimum, lack the scoped lookup and use the old one.
+    """
+    identifier = (DOMAIN, device_id)
+    if hasattr(registry, "async_get_device_by_identifier"):
+        return registry.async_get_device_by_identifier(identifier, config_entry_id)
+    return registry.async_get_device(identifiers={identifier})  # pragma: no cover
+
+
 class WavespaUpdateCoordinator(DataUpdateCoordinator[WavespaApiResults]):
     """Update coordinator that polls the device status for all devices in an account."""
 
@@ -232,8 +248,8 @@ class WavespaUpdateCoordinator(DataUpdateCoordinator[WavespaApiResults]):
         """
         registry = dr.async_get(self.hass)
         for device_id, device in self.api.devices.items():
-            registry_entry = registry.async_get_device(
-                identifiers={(DOMAIN, device_id)}
+            registry_entry = _async_get_spa_device(
+                registry, device_id, self.config_entry.entry_id
             )
             if registry_entry is None:
                 continue

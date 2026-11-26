@@ -448,7 +448,9 @@ async def test_only_unbound_spas_can_be_removed(hass: HomeAssistant):
         await hass.async_block_till_done()
 
     registry = dr.async_get(hass)
-    bound = registry.async_get_device(identifiers={(DOMAIN, "did")})
+    bound = registry.async_get_device_by_identifier(
+        (DOMAIN, "did"), config_entry.entry_id
+    )
     stale = registry.async_get_or_create(
         config_entry_id=config_entry.entry_id, identifiers={(DOMAIN, "gone")}
     )

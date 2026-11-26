@@ -122,23 +122,30 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
             return None
         return HVACAction.HEATING if heating else HVACAction.IDLE
 
+    # Temperatures are reported through the native_* properties, which Home
+    # Assistant 2026.11 introduced in place of temperature_unit,
+    # current_temperature and target_temperature (removed in 2027.11). Earlier
+    # releases only read the old names, so those are attached below the class
+    # when the running Home Assistant lacks the new ones - defining them in the
+    # class body would trigger the deprecation warning on newer releases.
+
     @property
-    def current_temperature(self) -> float | None:
-        """Return the current temperature."""
+    def native_current_temperature(self) -> float | None:
+        """Return the current temperature, in the spa's own unit."""
         if not self.status:
             return None
         return as_int(self.status.attrs.get("Current_temperature"))
 
     @property
-    def target_temperature(self) -> float | None:
-        """Return the temperature we try to reach."""
+    def native_target_temperature(self) -> float | None:
+        """Return the temperature we try to reach, in the spa's own unit."""
         if not self.status:
             return None
         return as_int(self.status.attrs.get("Temperature_setup"))
 
     @property
-    def temperature_unit(self) -> str:
-        """Return the unit of measurement used by the platform."""
+    def native_temperature_unit(self) -> str:
+        """Return the unit the spa reports temperatures in."""
         # Looked up with .get() rather than indexing: a bindings refresh that
         # omits the device would otherwise raise from a property Home Assistant
         # reads routinely.
@@ -157,7 +164,7 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
         """
         return (
             _SPA_MIN_TEMP_C
-            if self.temperature_unit == UnitOfTemperature.CELSIUS
+            if self.native_temperature_unit == UnitOfTemperature.CELSIUS
             else _SPA_MIN_TEMP_F
         )
 
@@ -170,7 +177,7 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
         """
         return (
             _SPA_MAX_TEMP_C
-            if self.temperature_unit == UnitOfTemperature.CELSIUS
+            if self.native_temperature_unit == UnitOfTemperature.CELSIUS
             else _SPA_MAX_TEMP_F
         )
 
@@ -196,3 +203,25 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
                 self.device_id, target_temperature
             )
         await self.coordinator.async_request_refresh()
+
+
+# Home Assistant before 2026.11 has no native_* temperature properties and
+# reads the old names instead. Attached with setattr rather than declared in
+# the class, so newer releases - where the old names are deprecated and
+# declaring them is what raises the warning - never see them.
+def _legacy_alias(native: str) -> property:
+    """Return a read-only property serving the given native_* property."""
+
+    def _get(self: WaveSpaThermostat) -> Any:
+        return getattr(self, native)
+
+    return property(_get)
+
+
+if not hasattr(ClimateEntity, "native_temperature_unit"):  # pragma: no branch
+    for _legacy, _native in (
+        ("temperature_unit", "native_temperature_unit"),
+        ("current_temperature", "native_current_temperature"),
+        ("target_temperature", "native_target_temperature"),
+    ):
+        setattr(WaveSpaThermostat, _legacy, _legacy_alias(_native))
