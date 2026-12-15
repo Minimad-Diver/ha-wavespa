@@ -254,6 +254,9 @@ async def test_setup_entry_expired_token(hass: HomeAssistant, bypass_get_data):
     assert updated_entry is not None
     assert updated_entry.data[CONF_USER_TOKEN] == expected_token.user_token
     assert updated_entry.data[CONF_USER_TOKEN_EXPIRY] == expected_token.expiry
+    # The entry had no unique ID; setup adopts the account UID so a later
+    # reauthentication is not refused as "a different account".
+    assert updated_entry.unique_id == expected_token.user_id
 
 
 async def test_setup_entry_exception(hass: HomeAssistant, error_on_get_data):

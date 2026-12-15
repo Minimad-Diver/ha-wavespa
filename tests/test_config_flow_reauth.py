@@ -101,6 +101,19 @@ def _add_entry(hass, entry_id: str) -> MockConfigEntry:
     return entry
 
 
+def _add_legacy_entry(hass, entry_id: str) -> MockConfigEntry:
+    """Add an entry created before the config flow set unique IDs."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=dict(_STORED_DATA),
+        unique_id=None,
+        version=2,
+        entry_id=entry_id,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
 def _token(uid: str = _EXISTING_UID) -> WavespaUserToken:
     return WavespaUserToken(user_id=uid, user_token="new-token", expiry=999)
 
@@ -163,6 +176,44 @@ class TestReauth:
         assert result["reason"] == "wrong_account"
         # The original account is untouched
         assert entry.data[CONF_UID] == _EXISTING_UID
+        assert entry.data[CONF_USER_TOKEN] == "old-token"
+
+    async def test_entry_without_unique_id_can_reauthenticate(self, hass) -> None:
+        """Entries made before unique IDs existed have none.
+
+        Comparing the login against that None refused every password as
+        "a different account", so such entries could never reauthenticate.
+        """
+        entry = _add_legacy_entry(hass, "reauth_legacy")
+        result = await entry.start_reauth_flow(hass)
+
+        with _patch_login(return_value=_token()):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], user_input={CONF_PASSWORD: "new-password"}
+            )
+            await hass.async_block_till_done()
+
+        assert result["type"] == FlowResultType.ABORT
+        assert result["reason"] == "reauth_successful"
+        assert entry.unique_id == _EXISTING_UID
+        assert entry.data[CONF_USER_TOKEN] == "new-token"
+
+    async def test_entry_without_unique_id_refuses_another_account(
+        self, hass
+    ) -> None:
+        """Without a unique ID, the UID stored in the data still guards it."""
+        entry = _add_legacy_entry(hass, "reauth_legacy_mismatch")
+        result = await entry.start_reauth_flow(hass)
+
+        with _patch_login(return_value=_token(uid="uid-somebody-else")):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], user_input={CONF_PASSWORD: "their-password"}
+            )
+            await hass.async_block_till_done()
+
+        assert result["type"] == FlowResultType.ABORT
+        assert result["reason"] == "wrong_account"
+        assert entry.unique_id is None
         assert entry.data[CONF_USER_TOKEN] == "old-token"
 
     @pytest.mark.parametrize(("raised", "expected"), _ERROR_CASES)

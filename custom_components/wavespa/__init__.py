@@ -138,6 +138,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> b
             },
         )
 
+    # Entries created before the config flow set unique IDs have none, which
+    # made every reauthentication fail as "a different account". Adopt the
+    # account UID, unless another entry already claims it.
+    if entry.unique_id is None and uid:
+        claimed = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, uid)
+        if claimed is None:
+            hass.config_entries.async_update_entry(entry, unique_id=uid)
+
     api = WavespaApi(session, user_token, api_root)
     coordinator = WavespaUpdateCoordinator(hass, entry, api)
     await coordinator.async_config_entry_first_refresh()
