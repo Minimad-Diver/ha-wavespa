@@ -433,6 +433,7 @@ async def test_only_unbound_spas_can_be_removed(hass: HomeAssistant):
     from homeassistant.helpers import device_registry as dr
 
     from custom_components.wavespa import async_remove_config_entry_device
+    from custom_components.wavespa.coordinator import _async_get_spa_device
 
     config_entry = _bound_entry(hass, "removal")
 
@@ -451,9 +452,10 @@ async def test_only_unbound_spas_can_be_removed(hass: HomeAssistant):
         await hass.async_block_till_done()
 
     registry = dr.async_get(hass)
-    bound = registry.async_get_device_by_identifier(
-        (DOMAIN, "did"), config_entry.entry_id
-    )
+    # Through the integration's own lookup, which picks whichever registry
+    # call this Home Assistant has: the scoped one is missing from older
+    # releases, so calling it directly failed on the 2025.11 minimum.
+    bound = _async_get_spa_device(registry, "did", config_entry.entry_id)
     stale = registry.async_get_or_create(
         config_entry_id=config_entry.entry_id, identifiers={(DOMAIN, "gone")}
     )
