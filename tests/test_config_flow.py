@@ -10,6 +10,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 import pytest
 
 from custom_components.wavespa.wavespa.model import WavespaUserToken
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from custom_components.wavespa.const import (
     CONF_API_ROOT,
     CONF_BUBBLES_WATTS,
@@ -17,11 +18,9 @@ from custom_components.wavespa.const import (
     CONF_HEATER_WATTS,
     CONF_LAN_HOST,
     CONF_API_ROOT_EU,
-    CONF_PASSWORD,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
-    CONF_USERNAME,
     DOMAIN,
 )
 
@@ -124,7 +123,7 @@ async def test_failed_config_flow(hass, error_on_auth):
     )
 
     assert result["type"] == FlowResultType.FORM
-    assert result["errors"] == {"base": "unknown_connection_error"}
+    assert result["errors"] == {"base": "unknown"}
 
 
 async def test_options_flow_sets_wattages(hass):

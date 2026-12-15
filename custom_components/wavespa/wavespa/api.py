@@ -153,10 +153,12 @@ class WavespaApi:
         """
         body = {"username": username, "password": password, "lang": "en"}
 
-        async with asyncio.timeout(_TIMEOUT):
-            response = await session.post(
+        async with (
+            asyncio.timeout(_TIMEOUT),
+            session.post(
                 f"{api_root}/app/login", headers=_HEADERS, json=body
-            )
+            ) as response,
+        ):
             await _raise_for_status(response)
             api_data = await response.json()
 
@@ -341,6 +343,14 @@ class WavespaApi:
 
         return WavespaApiResults(self._state_cache)
 
+    def set_user_token(self, user_token: str) -> None:
+        """Replace the token used for every subsequent request.
+
+        Called after a silent re-login, so the coordinator can recover from an
+        expired token without rebuilding the API object and its caches.
+        """
+        self._user_token = user_token
+
     def cached_results(self) -> WavespaApiResults:
         """Return a snapshot of the cached state for every known device."""
         return WavespaApiResults(self._state_cache)
@@ -477,8 +487,13 @@ class WavespaApi:
         """Make an API call to the specified URL, returning the response as a JSON object."""
         headers = dict(_HEADERS)
         headers["X-Gizwits-User-token"] = self._user_token
-        async with asyncio.timeout(_TIMEOUT):
-            response = await self._session.get(url, headers=headers)
+        # The response is used as a context manager so its connection goes
+        # back to Home Assistant's shared pool even when _raise_for_status
+        # raises before the body has been read.
+        async with (
+            asyncio.timeout(_TIMEOUT),
+            self._session.get(url, headers=headers) as response,
+        ):
             await _raise_for_status(response)
 
             # All API responses are encoded using JSON, however the headers often incorrectly
@@ -499,8 +514,13 @@ class WavespaApi:
         """Make an API call to the specified URL, returning the response as a JSON object."""
         headers = dict(_HEADERS)
         headers["X-Gizwits-User-token"] = self._user_token
-        async with asyncio.timeout(_TIMEOUT):
-            response = await self._session.post(url, headers=headers, json=body)
+        # The response is used as a context manager so its connection goes
+        # back to Home Assistant's shared pool even when _raise_for_status
+        # raises before the body has been read.
+        async with (
+            asyncio.timeout(_TIMEOUT),
+            self._session.post(url, headers=headers, json=body) as response,
+        ):
             await _raise_for_status(response)
 
             # All API responses are encoded using JSON, however the headers often incorrectly

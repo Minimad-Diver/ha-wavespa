@@ -9,16 +9,16 @@ from datetime import datetime
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
-from homeassistant.core import CALLBACK_TYPE, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_call_later
-from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
+from .const import DOMAIN
 from .coordinator import WavespaConfigEntry, WavespaUpdateCoordinator
+from .entity import WavespaEntity, async_add_device_entities
 from .wavespa.api import WavespaApi, WavespaException
-from .wavespa.model import WavespaDeviceStatus, WavespaDeviceType
-from .entity import WavespaEntity
+from .wavespa.model import WavespaDevice, WavespaDeviceStatus
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -60,31 +60,15 @@ async def async_setup_entry(
     """Set up switch entities."""
     coordinator = config_entry.runtime_data
 
-    entities: list[WavespaEntity] = []
+    def build(device_id: str, device: WavespaDevice) -> list[WavespaEntity]:
+        if not device.is_supported_spa:
+            return []
+        return [
+            WavespaSwitch(coordinator, config_entry, device_id, description)
+            for description in (_SPA_FILTER_SWITCH, _SPA_BUBBLES_SWITCH)
+        ]
 
-    for device_id, device in coordinator.api.devices.items():
-        if device.device_type in [
-            WavespaDeviceType.WAVESPA_EU,
-            WavespaDeviceType.WAVESPA_US,
-        ]:
-            entities.extend(
-                [
-                    WavespaSwitch(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                        _SPA_FILTER_SWITCH,
-                    ),
-                    WavespaSwitch(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                        _SPA_BUBBLES_SWITCH,
-                    ),
-                ]
-            )
-
-    async_add_entities(entities)
+    async_add_device_entities(config_entry, async_add_entities, build)
 
 
 class WavespaSwitch(WavespaEntity, SwitchEntity):
@@ -172,6 +156,7 @@ class WavespaSwitch(WavespaEntity, SwitchEntity):
 
         return None
 
+    @callback
     def _handle_coordinator_update(self) -> None:
         """Clear the optimistic value once the device confirms it.
 
@@ -216,7 +201,9 @@ class WavespaSwitch(WavespaEntity, SwitchEntity):
             self._clear_optimistic()
             self.async_write_ha_state()
             raise HomeAssistantError(
-                f"Failed to turn {'on' if value else 'off'} {self.name}: {ex}"
+                translation_domain=DOMAIN,
+                translation_key="switch_on_failed" if value else "switch_off_failed",
+                translation_placeholders={"entity": str(self.name), "error": str(ex)},
             ) from ex
 
         await self.coordinator.async_request_refresh()

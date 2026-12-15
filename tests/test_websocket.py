@@ -7,10 +7,11 @@ from types import FrameType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import websockets.exceptions
+from aiohttp import WSMsgType
 
 from custom_components.wavespa.wavespa.websocket import (
     GizwitsWebSocket,
+    GizwitsWebSocketAuthException,
     GizwitsWebSocketException,
 )
 
@@ -27,6 +28,7 @@ def _stack_depth() -> int:
 
 def _make_ws(**kwargs) -> GizwitsWebSocket:
     """Build a client with sensible defaults for the fields under test."""
+    kwargs.setdefault("session", MagicMock())
     kwargs.setdefault("uid", "test_uid")
     kwargs.setdefault("token", "test_token")
     kwargs.setdefault("ws_host", "m2m.gizwits.com")
@@ -35,110 +37,189 @@ def _make_ws(**kwargs) -> GizwitsWebSocket:
     return GizwitsWebSocket(**kwargs)
 
 
+def _frame(payload: str, msg_type: WSMsgType = WSMsgType.TEXT) -> MagicMock:
+    """Build a stand-in for an aiohttp WSMessage."""
+    message = MagicMock()
+    message.type = msg_type
+    message.data = payload
+    return message
+
+
+def _socket(login_response: dict | None = None) -> MagicMock:
+    """Build a stand-in for aiohttp's ClientWebSocketResponse."""
+    mock_ws = MagicMock()
+    mock_ws.send_str = AsyncMock()
+    mock_ws.close = AsyncMock()
+    mock_ws.close_code = 1000
+    mock_ws.receive = AsyncMock(
+        return_value=_frame(
+            json.dumps(
+                login_response or {"cmd": "login_res", "data": {"success": True}}
+            )
+        )
+    )
+    return mock_ws
+
+
+def _session_for(mock_ws: MagicMock) -> MagicMock:
+    """Build a session whose ws_connect returns the given socket."""
+    session = MagicMock()
+    session.ws_connect = AsyncMock(return_value=mock_ws)
+    return session
+
+
+def _iterate(*messages: MagicMock):
+    """Make a mock socket's `async for` yield the given frames, then end."""
+
+    async def _gen():
+        for message in messages:
+            yield message
+
+    return lambda self: _gen()
+
+
 @pytest.mark.asyncio
 async def test_websocket_connect_success():
     """Test successful WebSocket connection and authentication."""
-    ws = _make_ws(uid="test_uid_123", token="test_token_abc")
+    mock_ws = _socket()
+    session = _session_for(mock_ws)
+    ws = _make_ws(session=session, uid="test_uid_123", token="test_token_abc")
 
     # Should not be connected initially
     assert not ws.is_connected
 
-    with patch(
-        "custom_components.wavespa.wavespa.websocket.websockets.connect"
-    ) as mock_connect:
-        with patch("homeassistant.util.ssl.get_default_context") as mock_ssl:
-            mock_ws = MagicMock()
-            mock_ws.send = AsyncMock()
-            mock_ws.close = AsyncMock()
-            mock_ssl.return_value = MagicMock()
+    await ws.connect()
 
-            # Make connect return coroutine
-            async def mock_connect_coro(*args, **kwargs):
-                return mock_ws
+    # Verify connection established
+    assert ws.is_connected
 
-            mock_connect.side_effect = mock_connect_coro
+    # Verify connection called with correct URL, through Home Assistant's
+    # shared session rather than a separately pinned library
+    session.ws_connect.assert_awaited_once()
+    assert (
+        session.ws_connect.call_args.args[0] == "wss://m2m.gizwits.com:8880/ws/app/v1"
+    )
+    assert session.ws_connect.call_args.kwargs["heartbeat"] == 30
 
-            # Mock successful login response
-            mock_ws.recv = AsyncMock(
-                return_value=json.dumps({"cmd": "login_res", "data": {"success": True}})
-            )
+    # Verify login message sent
+    mock_ws.send_str.assert_called_once()
+    login_msg = json.loads(mock_ws.send_str.call_args[0][0])
+    assert login_msg["cmd"] == "login_req"
+    assert login_msg["data"]["uid"] == "test_uid_123"
+    assert login_msg["data"]["token"] == "test_token_abc"
+    assert login_msg["data"]["auto_subscribe"] is True
 
-            await ws.connect()
-
-            # Verify connection established
-            assert ws.is_connected
-
-            # Verify connection called with correct URL
-            mock_connect.assert_called_once()
-            call_args = mock_connect.call_args[0]
-            assert call_args[0] == "wss://m2m.gizwits.com:8880/ws/app/v1"
-
-            # Verify login message sent
-            mock_ws.send.assert_called_once()
-            login_msg = json.loads(mock_ws.send.call_args[0][0])
-            assert login_msg["cmd"] == "login_req"
-            assert login_msg["data"]["uid"] == "test_uid_123"
-            assert login_msg["data"]["token"] == "test_token_abc"
-            assert login_msg["data"]["auto_subscribe"] is True
-
-            # Cleanup
-            await ws.disconnect()
+    # Cleanup
+    await ws.disconnect()
 
 
 @pytest.mark.asyncio
 async def test_websocket_login_failure():
     """Test that a refused login is raised for the supervisor to handle."""
-    ws = _make_ws(uid="bad_uid", token="bad_token")
+    mock_ws = _socket(
+        {"cmd": "login_res", "data": {"success": False, "msg": "Invalid credentials"}}
+    )
+    ws = _make_ws(session=_session_for(mock_ws), uid="bad_uid", token="bad_token")
 
-    with patch(
-        "custom_components.wavespa.wavespa.websocket.websockets.connect"
-    ) as mock_connect:
-        with patch("homeassistant.util.ssl.get_default_context") as mock_ssl:
-            mock_ws = MagicMock()
-            mock_ws.send = AsyncMock()
-            mock_ws.close = AsyncMock()
-            mock_ssl.return_value = MagicMock()
+    with pytest.raises(GizwitsWebSocketAuthException, match="Invalid credentials"):
+        await ws.connect()
 
-            async def mock_connect_coro(*args, **kwargs):
-                return mock_ws
+    assert not ws.is_connected
 
-            mock_connect.side_effect = mock_connect_coro
 
-            # Mock failed login response
-            mock_ws.recv = AsyncMock(
-                return_value=json.dumps(
-                    {
-                        "cmd": "login_res",
-                        "data": {"success": False, "msg": "Invalid credentials"},
-                    }
-                )
-            )
+@pytest.mark.asyncio
+async def test_websocket_unexpected_login_reply():
+    """A reply that isn't login_res is a protocol error, not an auth failure."""
+    mock_ws = _socket({"cmd": "something_else"})
+    ws = _make_ws(session=_session_for(mock_ws))
 
-            with pytest.raises(GizwitsWebSocketException, match="Invalid credentials"):
-                await ws.connect()
+    with pytest.raises(GizwitsWebSocketException, match="Expected login_res") as exc:
+        await ws.connect()
 
-            assert not ws.is_connected
+    assert not isinstance(exc.value, GizwitsWebSocketAuthException)
+
+
+@pytest.mark.asyncio
+async def test_websocket_non_text_login_reply():
+    """A close frame instead of a login reply is reported, not decoded."""
+    mock_ws = _socket()
+    mock_ws.receive = AsyncMock(return_value=_frame("", WSMsgType.CLOSE))
+    ws = _make_ws(session=_session_for(mock_ws))
+
+    with pytest.raises(GizwitsWebSocketException, match="CLOSE"):
+        await ws.connect()
 
 
 @pytest.mark.asyncio
 async def test_websocket_connection_error():
     """Test that a transport failure is raised for the supervisor to handle."""
-    ws = _make_ws()
+    session = MagicMock()
+    session.ws_connect = AsyncMock(side_effect=OSError("Connection refused"))
+    ws = _make_ws(session=session)
 
-    with patch(
-        "custom_components.wavespa.wavespa.websocket.websockets.connect"
-    ) as mock_connect:
-        with patch("homeassistant.util.ssl.get_default_context"):
+    with pytest.raises(OSError, match="Connection refused"):
+        await ws.connect()
 
-            async def mock_connect_error(*args, **kwargs):
-                raise OSError("Connection refused")
+    assert not ws.is_connected
 
-            mock_connect.side_effect = mock_connect_error
 
-            with pytest.raises(OSError, match="Connection refused"):
-                await ws.connect()
+@pytest.mark.asyncio
+async def test_login_refusals_notify_after_a_run():
+    """Repeated refusals ask the owner for a new token; one blip does not."""
+    login_failed = MagicMock()
+    ws = _make_ws(login_failed_callback=login_failed)
+    attempts: list[int] = []
 
-            assert not ws.is_connected
+    async def refused_connect():
+        attempts.append(1)
+        if len(attempts) >= 4:
+            ws._close_event.set()
+        raise GizwitsWebSocketAuthException("Login failed: token expired")
+
+    with patch.object(ws, "connect", side_effect=refused_connect):
+        with patch.object(ws, "_wait_before_retry", new=AsyncMock()):
+            await ws.async_run()
+
+    # Four refusals: the callback fires on the third, then the count restarts.
+    login_failed.assert_called_once()
+    assert ws._login_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_login_resets_the_refusal_count():
+    ws = _make_ws(login_failed_callback=MagicMock())
+    ws._login_failures = 2
+
+    async def listen_once():
+        ws._close_event.set()
+
+    with patch.object(ws, "connect", new=AsyncMock()):
+        with patch.object(ws, "_listen_loop", side_effect=listen_once):
+            await ws.async_run()
+
+    assert ws._login_failures == 0
+
+
+def test_login_failed_callback_exception_is_contained():
+    ws = _make_ws(login_failed_callback=MagicMock(side_effect=Exception("boom")))
+    ws._login_failures = 2
+
+    # Should not raise
+    ws._record_login_failure()
+
+
+@pytest.mark.asyncio
+async def test_update_token_is_used_for_the_next_login():
+    """A refreshed token reaches the next connection attempt."""
+    mock_ws = _socket()
+    ws = _make_ws(session=_session_for(mock_ws), token="old")
+
+    ws.update_token("new")
+    await ws.connect()
+
+    login_msg = json.loads(mock_ws.send_str.call_args[0][0])
+    assert login_msg["data"]["token"] == "new"
+    await ws.disconnect()
 
 
 @pytest.mark.asyncio
@@ -402,74 +483,41 @@ async def test_websocket_callback_exception_handling():
 @pytest.mark.asyncio
 async def test_websocket_disconnect():
     """Test graceful disconnection."""
-    ws = _make_ws()
+    mock_ws = _socket()
+    ws = _make_ws(session=_session_for(mock_ws))
 
-    with patch(
-        "custom_components.wavespa.wavespa.websocket.websockets.connect"
-    ) as mock_connect:
-        with patch("homeassistant.util.ssl.get_default_context"):
-            mock_ws = MagicMock()
-            mock_ws.send = AsyncMock()
-            mock_ws.close = AsyncMock()
+    await ws.connect()
 
-            async def mock_connect_coro(*args, **kwargs):
-                return mock_ws
+    # Verify connected
+    assert ws.is_connected
 
-            mock_connect.side_effect = mock_connect_coro
+    # Disconnect
+    await ws.disconnect()
 
-            # Mock successful login
-            mock_ws.recv = AsyncMock(
-                return_value=json.dumps({"cmd": "login_res", "data": {"success": True}})
-            )
+    # Verify disconnected
+    assert not ws.is_connected
+    mock_ws.close.assert_called_once()
 
-            await ws.connect()
-
-            # Verify connected
-            assert ws.is_connected
-
-            # Disconnect
-            await ws.disconnect()
-
-            # Verify disconnected
-            assert not ws.is_connected
-            mock_ws.close.assert_called_once()
-
-            # Safe to call again
-            await ws.disconnect()
-            mock_ws.close.assert_called_once()
+    # Safe to call again
+    await ws.disconnect()
+    mock_ws.close.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_websocket_already_connected():
     """Test connect() when WebSocket already connected."""
-    ws = _make_ws()
+    session = _session_for(_socket())
+    ws = _make_ws(session=session)
 
-    with patch(
-        "custom_components.wavespa.wavespa.websocket.websockets.connect"
-    ) as mock_connect:
-        with patch("homeassistant.util.ssl.get_default_context"):
-            mock_ws = MagicMock()
-            mock_ws.send = AsyncMock()
-            mock_ws.close = AsyncMock()
+    await ws.connect()
 
-            async def mock_connect_coro(*args, **kwargs):
-                return mock_ws
+    # Try to connect again
+    await ws.connect()
 
-            mock_connect.side_effect = mock_connect_coro
+    # Should only connect once (second call exits early)
+    assert session.ws_connect.call_count == 1
 
-            mock_ws.recv = AsyncMock(
-                return_value=json.dumps({"cmd": "login_res", "data": {"success": True}})
-            )
-
-            await ws.connect()
-
-            # Try to connect again
-            await ws.connect()
-
-            # Should only connect once (second call exits early)
-            assert mock_connect.call_count == 1
-
-            await ws.disconnect()
+    await ws.disconnect()
 
 
 def test_device_ids_are_masked_in_logs():
@@ -501,13 +549,12 @@ async def test_login_declares_the_heartbeat_interval_it_honours():
     from custom_components.wavespa.wavespa import websocket as ws_module
 
     ws = _make_ws()
-    mock_ws = MagicMock()
-    mock_ws.send = AsyncMock()
+    mock_ws = _socket()
     ws._websocket = mock_ws
 
     await ws._send_login()
 
-    login_msg = json.loads(mock_ws.send.call_args[0][0])
+    login_msg = json.loads(mock_ws.send_str.call_args[0][0])
     assert (
         login_msg["data"]["heartbeat_interval"] == ws_module._HEARTBEAT_INTERVAL_SECONDS
     )
@@ -518,8 +565,7 @@ async def test_heartbeat_loop_sends_ping():
     """Test heartbeat loop sends ping messages."""
     ws = _make_ws()
 
-    mock_ws = MagicMock()
-    mock_ws.send = AsyncMock()
+    mock_ws = _socket()
     ws._websocket = mock_ws
     ws._connected = True
 
@@ -537,8 +583,8 @@ async def test_heartbeat_loop_sends_ping():
             pass
 
         # Verify ping was sent
-        assert mock_ws.send.called
-        ping_msg = json.loads(mock_ws.send.call_args[0][0])
+        assert mock_ws.send_str.called
+        ping_msg = json.loads(mock_ws.send_str.call_args[0][0])
         assert ping_msg["cmd"] == "ping"
 
 
@@ -552,26 +598,27 @@ async def test_listen_loop_processes_messages():
 
     ws = _make_ws(update_callback=update_callback)
 
-    # Mock WebSocket with messages
-    mock_ws = MagicMock()
+    # Mock WebSocket with messages, including a non-text frame to ignore
+    mock_ws = _socket()
     ws._websocket = mock_ws
-
-    # Create async iterator that yields messages then stops
-    messages = [
-        json.dumps(
-            {"cmd": "s2c_noti", "data": {"did": "device1", "attrs": {"power": 1}}}
+    mock_ws.__aiter__ = _iterate(
+        _frame(
+            json.dumps(
+                {"cmd": "s2c_noti", "data": {"did": "device1", "attrs": {"power": 1}}}
+            )
         ),
-        json.dumps({"cmd": "pong"}),
-        json.dumps(
-            {"cmd": "s2c_online_status", "data": {"did": "device1", "is_online": True}}
+        _frame("", WSMsgType.BINARY),
+        _frame(json.dumps({"cmd": "pong"})),
+        _frame(json.dumps({"cmd": "s2c_invalid_msg"})),
+        _frame(
+            json.dumps(
+                {
+                    "cmd": "s2c_online_status",
+                    "data": {"did": "device1", "is_online": True},
+                }
+            )
         ),
-    ]
-
-    async def mock_async_iter():
-        for msg in messages:
-            yield msg
-
-    mock_ws.__aiter__ = lambda self: mock_async_iter()
+    )
 
     # Run listen loop (will process messages then exit)
     await ws._listen_loop()
@@ -588,14 +635,11 @@ async def test_listen_loop_handles_json_decode_error():
     update_callback = MagicMock()
     ws = _make_ws(update_callback=update_callback)
 
-    mock_ws = MagicMock()
+    mock_ws = _socket()
     ws._websocket = mock_ws
 
     # Send malformed JSON
-    async def mock_async_iter():
-        yield "{ invalid json }"
-
-    mock_ws.__aiter__ = lambda self: mock_async_iter()
+    mock_ws.__aiter__ = _iterate(_frame("{ invalid json }"))
 
     # Should not raise exception
     await ws._listen_loop()
@@ -605,24 +649,66 @@ async def test_listen_loop_handles_json_decode_error():
 
 
 @pytest.mark.asyncio
-async def test_listen_loop_handles_connection_closed():
-    """Test listen loop returns when the connection closes."""
+async def test_listen_loop_handles_connection_closed(caplog):
+    """Test listen loop returns when the connection closes.
+
+    aiohttp ends the iteration itself on a close frame, so the loop simply
+    runs out; reconnecting is the supervisor's decision, not the loop's.
+    """
     ws = _make_ws()
 
-    mock_ws = MagicMock()
+    mock_ws = _socket()
+    mock_ws.close_code = 1006
     ws._websocket = mock_ws
     ws._connected = True
+    mock_ws.__aiter__ = _iterate()
 
-    # Simulate ConnectionClosed exception
-    async def mock_async_iter():
-        if False:
-            yield
-        raise websockets.exceptions.ConnectionClosed(None, None)
+    await ws._listen_loop()
 
-    mock_ws.__aiter__ = lambda self: mock_async_iter()
+    assert "closed unexpectedly (code 1006)" in caplog.text
 
-    # Returns normally - reconnecting is the supervisor's decision, not the
-    # listen loop's
+
+@pytest.mark.asyncio
+async def test_listen_loop_quiet_on_deliberate_close(caplog):
+    """Shutting down is not reported as an unexpected close."""
+    ws = _make_ws()
+    mock_ws = _socket()
+    ws._websocket = mock_ws
+    ws._close_event.set()
+    mock_ws.__aiter__ = _iterate()
+
+    await ws._listen_loop()
+
+    assert "closed unexpectedly" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_listen_loop_stops_on_error_frame():
+    """An error frame ends the loop so the supervisor can reconnect."""
+    update_callback = MagicMock()
+    ws = _make_ws(update_callback=update_callback)
+
+    mock_ws = _socket()
+    mock_ws.exception = MagicMock(return_value=OSError("reset"))
+    ws._websocket = mock_ws
+    mock_ws.__aiter__ = _iterate(
+        _frame("", WSMsgType.ERROR),
+        _frame(
+            json.dumps(
+                {"cmd": "s2c_noti", "data": {"did": "device1", "attrs": {"power": 1}}}
+            )
+        ),
+    )
+
+    await ws._listen_loop()
+
+    # Nothing after the error frame is processed
+    update_callback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_listen_loop_without_socket_returns():
+    ws = _make_ws()
     await ws._listen_loop()
 
 
@@ -669,15 +755,18 @@ async def test_listen_loop_forwards_online_status():
     seen: list[tuple[str, bool]] = []
     ws = _make_ws(online_status_callback=lambda did, online: seen.append((did, online)))
 
-    mock_ws = MagicMock()
+    mock_ws = _socket()
     ws._websocket = mock_ws
-
-    async def mock_async_iter():
-        yield json.dumps(
-            {"cmd": "s2c_online_status", "data": {"did": "device1", "is_online": False}}
+    mock_ws.__aiter__ = _iterate(
+        _frame(
+            json.dumps(
+                {
+                    "cmd": "s2c_online_status",
+                    "data": {"did": "device1", "is_online": False},
+                }
+            )
         )
-
-    mock_ws.__aiter__ = lambda self: mock_async_iter()
+    )
 
     await ws._listen_loop()
 

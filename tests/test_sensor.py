@@ -12,6 +12,7 @@ These tests cover:
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass
@@ -304,13 +305,13 @@ class TestEstimatedEnergySensor:
             # First update: 10 minutes elapsed at ESTIMATED_HEATER_WATTS.
             sensor._handle_coordinator_update()
             expected = ESTIMATED_HEATER_WATTS * (10 / 60) / 1000
-            assert sensor.native_value == round(expected, 3)
+            assert sensor.native_value == pytest.approx(expected)
 
             # Second update: 5 more minutes elapsed, still at
             # ESTIMATED_HEATER_WATTS (status attrs unchanged).
             sensor._handle_coordinator_update()
             expected += ESTIMATED_HEATER_WATTS * (5 / 60) / 1000
-            assert sensor.native_value == round(expected, 3)
+            assert sensor.native_value == pytest.approx(expected)
 
     def test_outage_is_not_backfilled(self):
         """A long gap is not booked at the pre-outage wattage.
@@ -380,7 +381,9 @@ class TestEstimatedEnergySensor:
 
             sensor._handle_coordinator_update()
 
-        assert sensor.native_value == round(ESTIMATED_HEATER_WATTS * (5 / 60) / 1000, 3)
+        assert sensor.native_value == pytest.approx(
+            ESTIMATED_HEATER_WATTS * (5 / 60) / 1000
+        )
 
     def test_no_integration_on_first_update_without_prior_timestamp(self):
         """Nothing accumulates if _last_update was never set (no prior baseline)."""
@@ -399,11 +402,12 @@ class TestEstimatedEnergySensor:
         assert sensor.native_value == 0.0
         assert sensor._last_watts == ESTIMATED_HEATER_WATTS
 
-    def test_native_value_rounds_to_three_decimals(self):
-        """native_value is rounded to 3 decimal places."""
+    def test_native_value_keeps_full_precision(self):
+        """Rounding is left to the display, so recorded values lose nothing."""
         sensor = self._make_sensor()
         sensor._energy_kwh = 1.23456789
-        assert sensor.native_value == 1.235
+        assert sensor.native_value == 1.23456789
+        assert sensor.suggested_display_precision == 3
 
     def test_extra_state_attributes(self):
         """Reports the same wattage assumptions as EstimatedPowerSensor."""

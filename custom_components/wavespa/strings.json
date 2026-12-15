@@ -7,6 +7,11 @@
           "username": "Username (e-mail address)",
           "password": "Password",
           "apiroot": "API location"
+        },
+        "data_description": {
+          "username": "The e-mail address you use to sign in to the Wavespa app.",
+          "password": "The password for your Wavespa app account.",
+          "apiroot": "The region your account was created in. If your account is not found, try the other region."
         }
       },
       "reauth_confirm": {
@@ -14,6 +19,9 @@
         "description": "The stored credentials for {username} are no longer valid. Please re-enter the password.",
         "data": {
           "password": "Password"
+        },
+        "data_description": {
+          "password": "The current password for your Wavespa app account."
         }
       },
       "reconfigure": {
@@ -23,6 +31,11 @@
           "username": "Username (e-mail address)",
           "password": "Password",
           "apiroot": "API location"
+        },
+        "data_description": {
+          "username": "The e-mail address you use to sign in to the Wavespa app.",
+          "password": "The password for your Wavespa app account.",
+          "apiroot": "The region your account was created in. If your account is not found, try the other region."
         }
       }
     },
@@ -30,7 +43,7 @@
       "cannot_connect": "Could not connect to the Wavespa API",
       "user_does_not_exist": "User account does not exist",
       "incorrect_password": "Incorrect password",
-      "unknown_connection_error": "Unexpected connector error - check logs for details"
+      "unknown": "Unexpected error - check logs for details"
     },
     "abort": {
       "already_configured": "This Wavespa account is already configured",
@@ -89,6 +102,29 @@
       }
     }
   },
+  "exceptions": {
+    "auth_failed": {
+      "message": "The Wavespa account credentials were rejected. Re-authenticate to continue."
+    },
+    "login_failed": {
+      "message": "Could not log in to the Wavespa API: {error}"
+    },
+    "update_failed": {
+      "message": "Could not fetch the spa status from the Wavespa API: {error}"
+    },
+    "set_hvac_mode_failed": {
+      "message": "Failed to set the heating mode: {error}"
+    },
+    "set_temperature_failed": {
+      "message": "Failed to set the target temperature: {error}"
+    },
+    "switch_on_failed": {
+      "message": "Failed to turn on {entity}: {error}"
+    },
+    "switch_off_failed": {
+      "message": "Failed to turn off {entity}: {error}"
+    }
+  },
   "options": {
     "step": {
       "init": {
@@ -102,6 +138,9 @@
           "search_for_spa": "Search my network for the spa, and fill in the address above"
         },
         "data_description": {
+          "heater_watts": "Power drawn while the heating element is running.",
+          "bubbles_watts": "Power drawn while the bubbles are on.",
+          "filter_watts": "Power drawn while the filter pump is running.",
           "lan_host": "Leave empty to use the cloud only.",
           "search_for_spa": "Tick this and press Submit. Nothing else is saved on that pass - your other changes are kept on the form so you can save them afterwards."
         }

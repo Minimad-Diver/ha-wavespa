@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum, auto
+from enum import Enum
 from math import floor
 from typing import Any
 
@@ -24,13 +24,6 @@ class WavespaDeviceType(Enum):
         if product_name == "Wave_SPA_US":
             return WavespaDeviceType.WAVESPA_US
         return WavespaDeviceType.UNKNOWN
-
-
-class TemperatureUnit(Enum):
-    """Temperature units supported by the spa."""
-
-    CELSIUS = auto()
-    FAHRENHEIT = auto()
 
 
 # Full service life of the filter, in whatever units "Time_filter" is reported
@@ -188,8 +181,8 @@ class WavespaDeviceStatus:
         current = as_int(self.attrs.get("Current_temperature"))
         if heat_on is None or target is None or current is None:
             return None
-        # Use >= for "reached" so an overshoot (e.g. 41 °C against a 40 °C
-        # target) still counts, rather than heating indefinitely.
+        # Heating only while strictly below the target: reaching it, or an
+        # overshoot (e.g. 41 °C against a 40 °C target), counts as idle.
         return heat_on and current < target
 
 
@@ -218,6 +211,18 @@ class WavespaDevice:
     def device_type(self) -> WavespaDeviceType:
         """Get the derived device type."""
         return WavespaDeviceType.from_api_product_name(self.product_name)
+
+    @property
+    def is_supported_spa(self) -> bool:
+        """Return True for the spa models the control platforms understand.
+
+        Unknown models still get the diagnostic sensors, which read nothing
+        model-specific, but not the controls or the power estimates.
+        """
+        return self.device_type in (
+            WavespaDeviceType.WAVESPA_EU,
+            WavespaDeviceType.WAVESPA_US,
+        )
 
 
 @dataclass

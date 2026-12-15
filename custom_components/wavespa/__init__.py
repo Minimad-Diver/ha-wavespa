@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
 from logging import getLogger
-from time import monotonic
+from time import monotonic, time
 
-from homeassistant.const import Platform
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -17,23 +17,24 @@ from homeassistant.components import network
 
 from .lan import CodecError, DatapointSchema, GizwitsLanSession
 from .lan.discovery import async_discover
-from .wavespa.api import WavespaApi, WavespaAuthException
-from .wavespa.websocket import GizwitsWebSocket
 from .const import (
-    CONFIG_VERSION,
     CONF_API_ROOT,
     CONF_API_ROOT_EU,
     CONF_LAN_HOST,
-    CONF_PASSWORD,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
-    CONF_USERNAME,
+    CONFIG_VERSION,
     DOMAIN,
 )
 from .coordinator import WavespaConfigEntry, WavespaUpdateCoordinator
+from .wavespa.api import WavespaApi, WavespaAuthException
+from .wavespa.websocket import GizwitsWebSocket
 
 _LOGGER = getLogger(__name__)
+
+# Refresh the stored token at setup if it expires within this window.
+_TOKEN_REFRESH_AT_SETUP_SECONDS = 30 * 24 * 60 * 60
 
 # Unique ID suffixes of entities this integration used to create and no longer
 # does. Home Assistant keeps registry entries for entities that stop being
@@ -245,22 +246,26 @@ async def _async_setup_lan(
 
 async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> bool:
     """Set up wavespa from a config entry."""
-    username = str(entry.data.get(CONF_USERNAME))
-    password = str(entry.data.get(CONF_PASSWORD))
-    api_root = str(entry.data.get(CONF_API_ROOT))
-    user_token = str(entry.data.get(CONF_USER_TOKEN))
+    username: str = entry.data[CONF_USERNAME]
+    password: str = entry.data[CONF_PASSWORD]
+    api_root: str = entry.data[CONF_API_ROOT]
+    # The token, its expiry and the UID are optional: older entries may lack
+    # them, and a missing one simply means logging in again. They are read
+    # without str() so that a missing token stays None rather than becoming
+    # the string "None", which would pass for a real token.
+    user_token: str | None = entry.data.get(CONF_USER_TOKEN)
     user_token_expiry = entry.data.get(CONF_USER_TOKEN_EXPIRY)
+    uid: str | None = entry.data.get(CONF_UID)
 
     if not isinstance(user_token_expiry, int):
         user_token_expiry = 0
 
     session = async_get_clientsession(hass)
 
-    # Check for an auth token
-    # If we have one that expires within 30 days, refresh it
-    # Also refresh if UID is missing (for WebSocket support)
-    expiry_cutoff = (datetime.now() + timedelta(days=30)).timestamp()
-    uid = entry.data.get(CONF_UID)
+    # Reuse the stored token unless it expires within 30 days, or the UID
+    # needed for the WebSocket is missing. The coordinator also logs in again
+    # if the token expires while Home Assistant keeps running.
+    expiry_cutoff = time() + _TOKEN_REFRESH_AT_SETUP_SECONDS
 
     if user_token and expiry_cutoff < user_token_expiry and uid:
         _LOGGER.debug("Reusing existing access token")
@@ -277,25 +282,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> b
         except WavespaAuthException as ex:
             # Credentials are no longer valid (e.g. password changed) -
             # retrying won't help, so prompt the user to re-authenticate.
-            _LOGGER.error("Authentication failed while refreshing token: %s", ex)
-            raise ConfigEntryAuthFailed from ex
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN, translation_key="auth_failed"
+            ) from ex
         except Exception as ex:  # pylint: disable=broad-except
             # Transient problem (network, server) - let HA retry setup later.
-            _LOGGER.error("Failed to refresh API token: %s", ex)
-            raise ConfigEntryNotReady from ex
+            raise ConfigEntryNotReady(
+                translation_domain=DOMAIN,
+                translation_key="login_failed",
+                translation_placeholders={"error": str(ex) or type(ex).__name__},
+            ) from ex
         user_token = token.user_token
         user_token_expiry = token.expiry
         uid = token.user_id
 
-        new_config_data = {
-            CONF_USER_TOKEN: user_token,
-            CONF_USER_TOKEN_EXPIRY: user_token_expiry,
-            CONF_UID: uid,
-        }
-
         hass.config_entries.async_update_entry(
-            entry, data={**entry.data, **new_config_data}
+            entry,
+            data={
+                **entry.data,
+                CONF_USER_TOKEN: user_token,
+                CONF_USER_TOKEN_EXPIRY: user_token_expiry,
+                CONF_UID: uid,
+            },
         )
+
+    # Entries created before the config flow set unique IDs have none, which
+    # made every reauthentication fail as "a different account". Adopt the
+    # account UID, unless another entry already claims it.
+    if entry.unique_id is None and uid:
+        claimed = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, uid)
+        if claimed is None:
+            hass.config_entries.async_update_entry(entry, unique_id=uid)
 
     api = WavespaApi(session, user_token, api_root)
     coordinator = WavespaUpdateCoordinator(hass, entry, api)
@@ -312,6 +329,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> b
                 first_device = next(iter(api.devices.values()))
 
                 ws_client = GizwitsWebSocket(
+                    session=session,
                     uid=uid,
                     token=user_token,
                     ws_host=first_device.ws_host,
@@ -320,6 +338,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> b
                     disconnect_callback=coordinator.handle_websocket_disconnect,
                     connect_callback=coordinator.set_websocket_active,
                     online_status_callback=coordinator.handle_websocket_online_status,
+                    login_failed_callback=coordinator.handle_websocket_login_failed,
                 )
 
                 # Run the supervisor for as long as the entry is loaded. Using
@@ -356,7 +375,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> b
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, _PLATFORMS)
 
-    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    # No update listener: the options flow reloads the entry itself
+    # (OptionsFlowWithReload), and reauth/reconfigure reload through
+    # async_update_reload_and_abort. A listener would reload a second time
+    # for those, and would also reload every time the coordinator stores a
+    # refreshed token.
     return True
 
 
@@ -384,9 +407,19 @@ async def async_unload_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> 
     return unload_ok
 
 
-async def async_reload_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> None:
-    """Reload config entry."""
-    await hass.config_entries.async_reload(entry.entry_id)
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: WavespaConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Allow a spa to be deleted from the UI once it has left the account.
+
+    A spa still bound to the account is refused, because the next update would
+    only recreate it.
+    """
+    devices = entry.runtime_data.api.devices
+    return not any(
+        domain == DOMAIN and device_id in devices
+        for domain, device_id in device_entry.identifiers
+    )
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> bool:

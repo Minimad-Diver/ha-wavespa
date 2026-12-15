@@ -6,17 +6,23 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature
-from homeassistant.components.climate.const import ATTR_HVAC_MODE, HVACAction, HVACMode
+from homeassistant.components.climate import (
+    ATTR_HVAC_MODE,
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
 from homeassistant.const import ATTR_TEMPERATURE, PRECISION_WHOLE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
+from .const import DOMAIN
 from .coordinator import WavespaConfigEntry, WavespaUpdateCoordinator
+from .entity import WavespaEntity, async_add_device_entities
 from .wavespa.api import WavespaException
-from .wavespa.model import WavespaDeviceType, as_int
-from .entity import WavespaEntity
+from .wavespa.model import WavespaDevice, WavespaDeviceType, as_int
 
 _SPA_MIN_TEMP_C = 20
 _SPA_MIN_TEMP_F = 68
@@ -30,8 +36,8 @@ _CLIMATE_FEATURES = (
 
 
 @contextmanager
-def _reporting_errors(action: str) -> Iterator[None]:
-    """Re-raise API failures as HomeAssistantError.
+def _reporting_errors(translation_key: str) -> Iterator[None]:
+    """Re-raise API failures as a translated HomeAssistantError.
 
     Home Assistant reports a HomeAssistantError from a service call as a
     message to the user; anything else surfaces as an unhandled traceback in
@@ -40,7 +46,11 @@ def _reporting_errors(action: str) -> Iterator[None]:
     try:
         yield
     except WavespaException as ex:
-        raise HomeAssistantError(f"Failed to {action}: {ex}") from ex
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key=translation_key,
+            translation_placeholders={"error": str(ex)},
+        ) from ex
 
 
 # Entity state comes from the coordinator, so updates are not per-entity
@@ -56,16 +66,12 @@ async def async_setup_entry(
     """Set up climate entities."""
     coordinator = config_entry.runtime_data
 
-    entities: list[WavespaEntity] = []
+    def build(device_id: str, device: WavespaDevice) -> list[WavespaEntity]:
+        if not device.is_supported_spa:
+            return []
+        return [WaveSpaThermostat(coordinator, config_entry, device_id)]
 
-    for device_id, device in coordinator.api.devices.items():
-        if device.device_type in [
-            WavespaDeviceType.WAVESPA_EU,
-            WavespaDeviceType.WAVESPA_US,
-        ]:
-            entities.append(WaveSpaThermostat(coordinator, config_entry, device_id))
-
-    async_add_entities(entities)
+    async_add_device_entities(config_entry, async_add_entities, build)
 
 
 class WaveSpaThermostat(WavespaEntity, ClimateEntity):
@@ -116,23 +122,30 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
             return None
         return HVACAction.HEATING if heating else HVACAction.IDLE
 
+    # Temperatures are reported through the native_* properties, which Home
+    # Assistant 2026.11 introduced in place of temperature_unit,
+    # current_temperature and target_temperature (removed in 2027.11). Earlier
+    # releases only read the old names, so those are attached below the class
+    # when the running Home Assistant lacks the new ones - defining them in the
+    # class body would trigger the deprecation warning on newer releases.
+
     @property
-    def current_temperature(self) -> float | None:
-        """Return the current temperature."""
+    def native_current_temperature(self) -> float | None:
+        """Return the current temperature, in the spa's own unit."""
         if not self.status:
             return None
         return as_int(self.status.attrs.get("Current_temperature"))
 
     @property
-    def target_temperature(self) -> float | None:
-        """Return the temperature we try to reach."""
+    def native_target_temperature(self) -> float | None:
+        """Return the temperature we try to reach, in the spa's own unit."""
         if not self.status:
             return None
         return as_int(self.status.attrs.get("Temperature_setup"))
 
     @property
-    def temperature_unit(self) -> str:
-        """Return the unit of measurement used by the platform."""
+    def native_temperature_unit(self) -> str:
+        """Return the unit the spa reports temperatures in."""
         # Looked up with .get() rather than indexing: a bindings refresh that
         # omits the device would otherwise raise from a property Home Assistant
         # reads routinely.
@@ -151,7 +164,7 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
         """
         return (
             _SPA_MIN_TEMP_C
-            if self.temperature_unit == UnitOfTemperature.CELSIUS
+            if self.native_temperature_unit == UnitOfTemperature.CELSIUS
             else _SPA_MIN_TEMP_F
         )
 
@@ -164,14 +177,14 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
         """
         return (
             _SPA_MAX_TEMP_C
-            if self.temperature_unit == UnitOfTemperature.CELSIUS
+            if self.native_temperature_unit == UnitOfTemperature.CELSIUS
             else _SPA_MAX_TEMP_F
         )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
         should_heat = hvac_mode == HVACMode.HEAT
-        with _reporting_errors("set the heating mode"):
+        with _reporting_errors("set_hvac_mode_failed"):
             await self.coordinator.api.spa_set_heat(self.device_id, should_heat)
         await self.coordinator.async_request_refresh()
 
@@ -181,7 +194,7 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
         if target_temperature is None:
             return
 
-        with _reporting_errors("set the target temperature"):
+        with _reporting_errors("set_temperature_failed"):
             if hvac_mode := kwargs.get(ATTR_HVAC_MODE):
                 should_heat = hvac_mode == HVACMode.HEAT
                 await self.coordinator.api.spa_set_heat(self.device_id, should_heat)
@@ -190,3 +203,25 @@ class WaveSpaThermostat(WavespaEntity, ClimateEntity):
                 self.device_id, target_temperature
             )
         await self.coordinator.async_request_refresh()
+
+
+# Home Assistant before 2026.11 has no native_* temperature properties and
+# reads the old names instead. Attached with setattr rather than declared in
+# the class, so newer releases - where the old names are deprecated and
+# declaring them is what raises the warning - never see them.
+def _legacy_alias(native: str) -> property:
+    """Return a read-only property serving the given native_* property."""
+
+    def _get(self: WaveSpaThermostat) -> Any:
+        return getattr(self, native)
+
+    return property(_get)
+
+
+if not hasattr(ClimateEntity, "native_temperature_unit"):  # pragma: no branch
+    for _legacy, _native in (
+        ("temperature_unit", "native_temperature_unit"),
+        ("current_temperature", "native_current_temperature"),
+        ("target_temperature", "native_target_temperature"),
+    ):
+        setattr(WaveSpaThermostat, _legacy, _legacy_alias(_native))

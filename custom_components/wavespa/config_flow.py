@@ -7,15 +7,17 @@ from logging import getLogger
 
 from typing import Any
 
-from aiohttp import ClientConnectionError
+from aiohttp import ClientError
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlow,
+    OptionsFlowWithReload,
 )
 from homeassistant.components import network
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import voluptuous as vol
@@ -38,12 +40,10 @@ from .const import (
     CONF_API_ROOT_EU,
     CONF_API_ROOT_US,
     CONF_LAN_HOST,
-    CONF_PASSWORD,
     CONF_SEARCH_FOR_SPA,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
-    CONF_USERNAME,
     DOMAIN,
 )
 
@@ -71,7 +71,7 @@ _WATTS_SELECTOR = selector.NumberSelector(
         max=10000,
         step=1,
         mode=selector.NumberSelectorMode.BOX,
-        unit_of_measurement="W",
+        unit_of_measurement=UnitOfPower.WATT,
     )
 )
 
@@ -106,6 +106,30 @@ async def validate_input(
     return config_entry_data
 
 
+async def _async_try_validate(
+    hass: HomeAssistant, user_input: dict[str, Any]
+) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    """Validate the input, returning (entry data, {}) or (None, form errors).
+
+    Shared by the user, reconfigure and reauth steps so the mapping from
+    failure to message lives in one place.
+    """
+    try:
+        return await validate_input(hass, user_input), {}
+    except WavespaUserDoesNotExistException:
+        error = "user_does_not_exist"
+    except WavespaIncorrectPasswordException:
+        error = "incorrect_password"
+    except (ClientError, TimeoutError):
+        # Covers connection failures, HTTP errors from raise_for_status and
+        # the request timeout - all "could not reach the service" to the user.
+        error = "cannot_connect"
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unexpected exception")
+        error = "unknown"
+    return None, {"base": error}
+
+
 class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for wavespa."""
 
@@ -120,20 +144,8 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
                 step_id="user", data_schema=_STEP_USER_DATA_SCHEMA
             )
 
-        errors = {}
-
-        try:
-            config_entry_data = await validate_input(self.hass, user_input)
-        except WavespaUserDoesNotExistException:
-            errors["base"] = "user_does_not_exist"
-        except WavespaIncorrectPasswordException:
-            errors["base"] = "incorrect_password"
-        except ClientConnectionError:
-            errors["base"] = "cannot_connect"
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception("Unexpected exception")
-            errors["base"] = "unknown_connection_error"
-        else:
+        config_entry_data, errors = await _async_try_validate(self.hass, user_input)
+        if config_entry_data is not None:
             # The account UID uniquely identifies the Wavespa account, so use
             # it to prevent the same account being added more than once.
             await self.async_set_unique_id(config_entry_data[CONF_UID])
@@ -144,7 +156,11 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
             )
 
         return self.async_show_form(
-            step_id="user", data_schema=_STEP_USER_DATA_SCHEMA, errors=errors
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(
+                _STEP_USER_DATA_SCHEMA, user_input
+            ),
+            errors=errors,
         )
 
     @staticmethod
@@ -178,27 +194,16 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
                 ),
             )
 
-        errors = {}
-
-        try:
-            config_entry_data = await validate_input(self.hass, user_input)
-        except WavespaUserDoesNotExistException:
-            errors["base"] = "user_does_not_exist"
-        except WavespaIncorrectPasswordException:
-            errors["base"] = "incorrect_password"
-        except ClientConnectionError:
-            errors["base"] = "cannot_connect"
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception("Unexpected exception")
-            errors["base"] = "unknown_connection_error"
-        else:
+        config_entry_data, errors = await _async_try_validate(self.hass, user_input)
+        if config_entry_data is not None:
             # Reconfiguring must not silently repoint the entry at a different
             # account - that would strand every device already registered here.
-            await self.async_set_unique_id(config_entry_data[CONF_UID])
-            self._abort_if_unique_id_mismatch(reason="wrong_account")
+            await self._async_check_same_account(reconfigure_entry, config_entry_data)
 
             return self.async_update_reload_and_abort(
-                reconfigure_entry, data_updates=config_entry_data
+                reconfigure_entry,
+                unique_id=config_entry_data[CONF_UID],
+                data_updates=config_entry_data,
             )
 
         return self.async_show_form(
@@ -208,6 +213,25 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
         )
+
+    async def _async_check_same_account(
+        self, entry: ConfigEntry, config_entry_data: dict[str, Any]
+    ) -> None:
+        """Abort with wrong_account unless the login is for the entry's account.
+
+        Entries created before the integration set unique IDs have none, and
+        comparing against that None refused every login, so reauthentication
+        could never succeed for them. For those, fall back to the account UID
+        stored in the entry's data; the caller then adopts it as the unique ID.
+        """
+        uid = config_entry_data[CONF_UID]
+        await self.async_set_unique_id(uid)
+        if entry.unique_id is not None:
+            self._abort_if_unique_id_mismatch(reason="wrong_account")
+            return
+        stored_uid = entry.data.get(CONF_UID)
+        if stored_uid is not None and stored_uid != uid:
+            raise AbortFlow("wrong_account")
 
     async def async_step_reauth(
         self, entry_data: Mapping[str, Any]
@@ -230,8 +254,6 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
                 },
             )
 
-        errors = {}
-
         # Reuse the stored username and API location; only the password
         # is re-entered.
         validate_data = {
@@ -240,24 +262,15 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_PASSWORD: user_input[CONF_PASSWORD],
         }
 
-        try:
-            config_entry_data = await validate_input(self.hass, validate_data)
-        except WavespaUserDoesNotExistException:
-            errors["base"] = "user_does_not_exist"
-        except WavespaIncorrectPasswordException:
-            errors["base"] = "incorrect_password"
-        except ClientConnectionError:
-            errors["base"] = "cannot_connect"
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception("Unexpected exception")
-            errors["base"] = "unknown_connection_error"
-        else:
+        config_entry_data, errors = await _async_try_validate(self.hass, validate_data)
+        if config_entry_data is not None:
             # The account must match the one already configured.
-            await self.async_set_unique_id(config_entry_data[CONF_UID])
-            self._abort_if_unique_id_mismatch(reason="wrong_account")
+            await self._async_check_same_account(reauth_entry, config_entry_data)
 
             return self.async_update_reload_and_abort(
-                reauth_entry, data_updates=config_entry_data
+                reauth_entry,
+                unique_id=config_entry_data[CONF_UID],
+                data_updates=config_entry_data,
             )
 
         return self.async_show_form(
@@ -268,7 +281,7 @@ class WavespaConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
-class WavespaOptionsFlow(OptionsFlow):
+class WavespaOptionsFlow(OptionsFlowWithReload):
     """Adjust the wattage assumptions, and optionally enable local control.
 
     The wattages are modelled, not metered: different models draw different
@@ -280,6 +293,10 @@ class WavespaOptionsFlow(OptionsFlow):
     The LAN host is blank by default. Local control needs an address that does
     not move, which is the user's job to arrange, so it is offered rather than
     assumed.
+
+    OptionsFlowWithReload reloads the entry when the options change, so the
+    sensors pick up new wattages, and the LAN session a new address, without
+    an update listener.
     """
 
     async def async_step_init(

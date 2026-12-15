@@ -21,6 +21,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -28,11 +29,9 @@ from custom_components.wavespa.const import (
     CONF_API_ROOT,
     CONF_API_ROOT_EU,
     CONF_LAN_HOST,
-    CONF_PASSWORD,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
-    CONF_USERNAME,
     DOMAIN,
 )
 from custom_components.wavespa.coordinator import WavespaUpdateCoordinator

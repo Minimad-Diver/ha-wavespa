@@ -14,9 +14,14 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfTime
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfEnergy,
+    UnitOfPower,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.const import EntityCategory
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
@@ -30,8 +35,8 @@ from .const import (
     DEFAULT_HEATER_WATTS,
 )
 from .coordinator import WavespaConfigEntry, WavespaUpdateCoordinator
-from .entity import WavespaEntity
-from .wavespa.model import WavespaDeviceStatus, WavespaDeviceType
+from .entity import WavespaEntity, async_add_device_entities
+from .wavespa.model import WavespaDevice, WavespaDeviceStatus
 
 _LOGGER = getLogger(__name__)
 
@@ -148,6 +153,17 @@ class EstimatedAssumptionsMixin:
 PARALLEL_UPDATES = 0
 
 
+_FILTER_PERCENT_DESCRIPTION = SensorEntityDescription(
+    key="percent_filter",
+    translation_key="percent_filter",
+    entity_category=EntityCategory.DIAGNOSTIC,
+    native_unit_of_measurement=PERCENTAGE,
+    # A measurement, so it gets long-term statistics and a history graph
+    # showing how quickly the filter is wearing.
+    state_class=SensorStateClass.MEASUREMENT,
+)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: WavespaConfigEntry,
@@ -155,54 +171,26 @@ async def async_setup_entry(
 ) -> None:
     """Add sensors for passed config_entry in HA."""
     coordinator = config_entry.runtime_data
-    entities: list[WavespaEntity] = []
 
-    for device_id, device in coordinator.api.devices.items():
+    def build(device_id: str, device: WavespaDevice) -> list[WavespaEntity]:
+        entities: list[WavespaEntity] = [
+            ProtocolVersionSensor(coordinator, config_entry, device_id),
+            FilterPercentSensor(
+                coordinator, config_entry, device_id, _FILTER_PERCENT_DESCRIPTION
+            ),
+            FilterTimeRemainingSensor(coordinator, config_entry, device_id),
+        ]
         # The wattage estimates assume the spa's Heater/Filter/Bubble loads,
         # so they only apply to the device types the other platforms support.
-        if device.device_type in [
-            WavespaDeviceType.WAVESPA_EU,
-            WavespaDeviceType.WAVESPA_US,
-        ]:
-            entities.extend(
-                [
-                    EstimatedPowerSensor(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                    ),
-                    EstimatedEnergySensor(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                    ),
-                    ActiveAlertSensor(
-                        coordinator,
-                        config_entry,
-                        device_id,
-                    ),
-                ]
-            )
-
-        entities.extend(
-            [
-                ProtocolVersionSensor(coordinator, config_entry, device_id),
-                FilterPercentSensor(
-                    coordinator,
-                    config_entry,
-                    device_id,
-                    SensorEntityDescription(
-                        key="percent_filter",
-                        translation_key="percent_filter",
-                        entity_category=EntityCategory.DIAGNOSTIC,
-                        native_unit_of_measurement="%",
-                    ),
-                ),
-                FilterTimeRemainingSensor(coordinator, config_entry, device_id),
+        if device.is_supported_spa:
+            entities += [
+                EstimatedPowerSensor(coordinator, config_entry, device_id),
+                EstimatedEnergySensor(coordinator, config_entry, device_id),
+                ActiveAlertSensor(coordinator, config_entry, device_id),
             ]
-        )
+        return entities
 
-    async_add_entities(entities)
+    async_add_device_entities(config_entry, async_add_entities, build)
 
 
 class ProtocolVersionSensor(WavespaEntity, SensorEntity):
@@ -210,6 +198,10 @@ class ProtocolVersionSensor(WavespaEntity, SensorEntity):
 
     _attr_translation_key = "protocol_version"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    # Static information of interest only when debugging, in the same spirit
+    # as moving the firmware versions onto the device page (#47). Existing
+    # installs keep the entity enabled; only new ones start with it disabled.
+    _attr_entity_registry_enabled_default = False
 
     def __init__(
         self,
@@ -386,6 +378,9 @@ class EstimatedEnergySensor(EstimatedAssumptionsMixin, WavespaEntity, RestoreSen
     _attr_device_class = SensorDeviceClass.ENERGY
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    # Rounded for display only. Rounding the state itself threw away the
+    # fraction accumulated between updates in every recorded value.
+    _attr_suggested_display_precision = 3
 
     _attr_translation_key = "estimated_energy"
 
@@ -472,4 +467,4 @@ class EstimatedEnergySensor(EstimatedAssumptionsMixin, WavespaEntity, RestoreSen
     @property
     def native_value(self) -> float:
         """Return the accumulated estimated energy in kWh."""
-        return round(self._energy_kwh, 3)
+        return self._energy_kwh

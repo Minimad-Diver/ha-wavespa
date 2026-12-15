@@ -328,8 +328,14 @@ class TestServiceCallFailures:
 
         switch = self._make_switch(AsyncMock(side_effect=WavespaException("boom")))
 
-        with pytest.raises(HomeAssistantError, match="Failed to turn on"):
+        with pytest.raises(HomeAssistantError) as excinfo:
             await switch.async_turn_on()
+
+        # Translated, so the UI shows a localised message rather than a string
+        # built in code.
+        assert excinfo.value.translation_domain == "wavespa"
+        assert excinfo.value.translation_key == "switch_on_failed"
+        assert excinfo.value.translation_placeholders["error"] == "boom"
 
     async def test_switch_failure_clears_optimistic_state(self):
         """A command that demonstrably failed must not keep showing as applied."""
@@ -356,10 +362,13 @@ class TestServiceCallFailures:
         )
         thermostat = WaveSpaThermostat(coordinator, MagicMock(), "test_device")
 
-        with pytest.raises(HomeAssistantError, match="Failed to set the heating mode"):
-            from homeassistant.components.climate.const import HVACMode
+        from homeassistant.components.climate import HVACMode
 
+        with pytest.raises(HomeAssistantError) as excinfo:
             await thermostat.async_set_hvac_mode(HVACMode.HEAT)
+
+        assert excinfo.value.translation_key == "set_hvac_mode_failed"
+        assert excinfo.value.translation_placeholders == {"error": "device offline"}
 
     async def test_climate_set_temperature_failure_raises(self):
         from homeassistant.const import ATTR_TEMPERATURE
@@ -375,10 +384,10 @@ class TestServiceCallFailures:
         )
         thermostat = WaveSpaThermostat(coordinator, MagicMock(), "test_device")
 
-        with pytest.raises(
-            HomeAssistantError, match="Failed to set the target temperature"
-        ):
+        with pytest.raises(HomeAssistantError) as excinfo:
             await thermostat.async_set_temperature(**{ATTR_TEMPERATURE: 38})
+
+        assert excinfo.value.translation_key == "set_temperature_failed"
 
 
 class TestOptimisticExpiry:
@@ -459,7 +468,7 @@ class TestOptimisticExpiry:
 
 
 class TestClimateTemperatureUnit:
-    """Test that temperature_unit is derived from the device type."""
+    """Test that the native temperature unit is derived from the device type."""
 
     def _make_thermostat(self, product_name: str = "Wave_SPA_EU"):
         """Create a WaveSpaThermostat for a device of the given product name."""
@@ -488,28 +497,68 @@ class TestClimateTemperatureUnit:
         from homeassistant.const import UnitOfTemperature
 
         thermostat = self._make_thermostat(product_name="Wave_SPA_EU")
-        assert thermostat.temperature_unit == str(UnitOfTemperature.CELSIUS)
+        assert thermostat.native_temperature_unit == str(UnitOfTemperature.CELSIUS)
 
     def test_temperature_unit_us_is_fahrenheit(self):
         """A US device reports in Fahrenheit."""
         from homeassistant.const import UnitOfTemperature
 
         thermostat = self._make_thermostat(product_name="Wave_SPA_US")
-        assert thermostat.temperature_unit == str(UnitOfTemperature.FAHRENHEIT)
+        assert thermostat.native_temperature_unit == str(UnitOfTemperature.FAHRENHEIT)
 
     def test_temperature_unit_unknown_defaults_celsius(self):
         """An unrecognised device type defaults to Celsius."""
         from homeassistant.const import UnitOfTemperature
 
         thermostat = self._make_thermostat(product_name="Something_Else")
-        assert thermostat.temperature_unit == str(UnitOfTemperature.CELSIUS)
+        assert thermostat.native_temperature_unit == str(UnitOfTemperature.CELSIUS)
 
     def test_temperature_unit_with_no_status(self):
         """Returns Celsius when status is None."""
         from homeassistant.const import UnitOfTemperature
 
         thermostat = self._make_thermostat_no_status()
-        assert thermostat.temperature_unit == str(UnitOfTemperature.CELSIUS)
+        assert thermostat.native_temperature_unit == str(UnitOfTemperature.CELSIUS)
+
+
+class TestClimateNativeTemperatureCompatibility:
+    """The old temperature names exist only where Home Assistant needs them.
+
+    Home Assistant 2026.11 deprecated temperature_unit, current_temperature
+    and target_temperature in favour of native_* (removal in 2027.11), and
+    warns about any entity that declares the old names. Earlier releases read
+    only the old names, so the thermostat attaches them there and nowhere else.
+    """
+
+    _LEGACY = ("temperature_unit", "current_temperature", "target_temperature")
+
+    def test_legacy_names_follow_the_running_home_assistant(self):
+        from homeassistant.components.climate import ClimateEntity
+
+        from custom_components.wavespa.climate import WaveSpaThermostat
+
+        declared = {name for name in self._LEGACY if name in vars(WaveSpaThermostat)}
+        if hasattr(ClimateEntity, "native_temperature_unit"):
+            assert declared == set(), "declaring these raises the deprecation"
+        else:
+            assert declared == set(self._LEGACY), "older releases need these"
+
+    def test_legacy_names_read_the_native_values(self):
+        from homeassistant.const import UnitOfTemperature
+
+        from custom_components.wavespa.climate import WaveSpaThermostat
+
+        device = _make_device(product_name="Wave_SPA_US")
+        status = _make_status({"Current_temperature": 99, "Temperature_setup": 102})
+        coordinator = _make_coordinator(device, status)
+        thermostat = WaveSpaThermostat(coordinator, MagicMock(), "test_device")
+
+        # On either generation of Home Assistant, the public names resolve to
+        # the spa's values: directly on older releases, through Home
+        # Assistant's own aliases on newer ones.
+        assert thermostat.temperature_unit == str(UnitOfTemperature.FAHRENHEIT)
+        assert thermostat.current_temperature == 99
+        assert thermostat.target_temperature == 102
 
 
 # ---------------------------------------------------------------------------
@@ -640,18 +689,18 @@ class TestClimateNoneGuards:
         return WaveSpaThermostat(coordinator, MagicMock(), "test_device")
 
     def test_current_temperature_without_status(self):
-        assert self._make_thermostat(None).current_temperature is None
+        assert self._make_thermostat(None).native_current_temperature is None
 
     def test_target_temperature_without_status(self):
-        assert self._make_thermostat(None).target_temperature is None
+        assert self._make_thermostat(None).native_target_temperature is None
 
     def test_current_temperature_is_read(self):
         thermostat = self._make_thermostat(_make_status({"Current_temperature": 31}))
-        assert thermostat.current_temperature == 31
+        assert thermostat.native_current_temperature == 31
 
     def test_target_temperature_is_read(self):
         thermostat = self._make_thermostat(_make_status({"Temperature_setup": 38}))
-        assert thermostat.target_temperature == 38
+        assert thermostat.native_target_temperature == 38
 
     def test_hvac_mode_without_status(self):
         assert self._make_thermostat(None).hvac_mode is None

@@ -6,8 +6,10 @@ DOMAIN = "wavespa"
 # config flow so async_migrate_entry can bound its migration steps without
 # importing the flow.
 CONFIG_VERSION = 2
-CONF_USERNAME = "username"
-CONF_PASSWORD = "password"
+
+# Username and password use Home Assistant's own CONF_USERNAME and
+# CONF_PASSWORD from homeassistant.const; only keys specific to this
+# integration are defined here.
 CONF_API_ROOT = "apiroot"
 CONF_API_ROOT_EU = "https://euapi.gizwits.com"
 CONF_API_ROOT_US = "https://usapi.gizwits.com"

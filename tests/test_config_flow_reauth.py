@@ -16,23 +16,22 @@ longer owns them.
 
 import threading
 from collections.abc import Generator
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from aiohttp import ClientConnectionError
+from aiohttp import ClientConnectionError, ClientResponseError
 from homeassistant import config_entries
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from custom_components.wavespa.const import (
     CONF_API_ROOT,
     CONF_API_ROOT_EU,
     CONF_API_ROOT_US,
-    CONF_PASSWORD,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
-    CONF_USERNAME,
     DOMAIN,
 )
 from custom_components.wavespa.wavespa.api import (
@@ -57,7 +56,14 @@ _ERROR_CASES = [
     (WavespaIncorrectPasswordException(), "incorrect_password"),
     (WavespaUserDoesNotExistException(), "user_does_not_exist"),
     (ClientConnectionError("unreachable"), "cannot_connect"),
-    (Exception("something else"), "unknown_connection_error"),
+    # A timeout and an HTTP error status are both "couldn't reach the
+    # service" to the user; they previously fell through to "unknown".
+    (TimeoutError(), "cannot_connect"),
+    (
+        ClientResponseError(MagicMock(), (), status=503, message="Unavailable"),
+        "cannot_connect",
+    ),
+    (Exception("something else"), "unknown"),
 ]
 
 
@@ -88,6 +94,19 @@ def _add_entry(hass, entry_id: str) -> MockConfigEntry:
         domain=DOMAIN,
         data=dict(_STORED_DATA),
         unique_id=_EXISTING_UID,
+        version=2,
+        entry_id=entry_id,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+def _add_legacy_entry(hass, entry_id: str) -> MockConfigEntry:
+    """Add an entry created before the config flow set unique IDs."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=dict(_STORED_DATA),
+        unique_id=None,
         version=2,
         entry_id=entry_id,
     )
@@ -157,6 +176,42 @@ class TestReauth:
         assert result["reason"] == "wrong_account"
         # The original account is untouched
         assert entry.data[CONF_UID] == _EXISTING_UID
+        assert entry.data[CONF_USER_TOKEN] == "old-token"
+
+    async def test_entry_without_unique_id_can_reauthenticate(self, hass) -> None:
+        """Entries made before unique IDs existed have none.
+
+        Comparing the login against that None refused every password as
+        "a different account", so such entries could never reauthenticate.
+        """
+        entry = _add_legacy_entry(hass, "reauth_legacy")
+        result = await entry.start_reauth_flow(hass)
+
+        with _patch_login(return_value=_token()):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], user_input={CONF_PASSWORD: "new-password"}
+            )
+            await hass.async_block_till_done()
+
+        assert result["type"] == FlowResultType.ABORT
+        assert result["reason"] == "reauth_successful"
+        assert entry.unique_id == _EXISTING_UID
+        assert entry.data[CONF_USER_TOKEN] == "new-token"
+
+    async def test_entry_without_unique_id_refuses_another_account(self, hass) -> None:
+        """Without a unique ID, the UID stored in the data still guards it."""
+        entry = _add_legacy_entry(hass, "reauth_legacy_mismatch")
+        result = await entry.start_reauth_flow(hass)
+
+        with _patch_login(return_value=_token(uid="uid-somebody-else")):
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], user_input={CONF_PASSWORD: "their-password"}
+            )
+            await hass.async_block_till_done()
+
+        assert result["type"] == FlowResultType.ABORT
+        assert result["reason"] == "wrong_account"
+        assert entry.unique_id is None
         assert entry.data[CONF_USER_TOKEN] == "old-token"
 
     @pytest.mark.parametrize(("raised", "expected"), _ERROR_CASES)
