@@ -198,9 +198,7 @@ class TestReauth:
         assert entry.unique_id == _EXISTING_UID
         assert entry.data[CONF_USER_TOKEN] == "new-token"
 
-    async def test_entry_without_unique_id_refuses_another_account(
-        self, hass
-    ) -> None:
+    async def test_entry_without_unique_id_refuses_another_account(self, hass) -> None:
         """Without a unique ID, the UID stored in the data still guards it."""
         entry = _add_legacy_entry(hass, "reauth_legacy_mismatch")
         result = await entry.start_reauth_flow(hass)
