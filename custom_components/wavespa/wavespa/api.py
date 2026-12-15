@@ -192,9 +192,35 @@ class WavespaApi:
                 raw["is_online"],
                 ws_host=raw.get("host", "m2m.gizwits.com"),
                 ws_port=raw.get("wss_port", 8880),
+                # Read defensively rather than indexed like did/protoc above:
+                # only the LAN transport needs it, so an account whose bindings
+                # omit it should lose local control, not fail setup outright.
+                product_key=raw.get("product_key", ""),
             )
             for raw in api_data["devices"]
         ]
+
+    async def get_datapoint_definition(self, product_key: str) -> dict[str, Any]:
+        """Fetch the datapoint definition describing a product's LAN payload.
+
+        This is what lets the LAN transport decode status without bundling a
+        layout per model: the definition names every datapoint and its position
+        in the payload, and its names are the same ones this API returns as
+        attrs. A new spa model therefore needs no code change, only its
+        product_key, which the bindings response carries.
+
+        Verified against the real endpoint: euapi and usapi both serve it over
+        HTTPS, byte-identical. Deliberately uses the account's own regional
+        api_root rather than api.gizwits.com, which is the host documented
+        elsewhere but has a broken TLS certificate chain.
+
+        The definition is static per product, so callers should cache it rather
+        than fetch it per connection. No authentication is needed, though
+        _do_get sends the user token regardless.
+        """
+        return await self._do_get(
+            f"{self._api_root}/app/datapoint?product_key={product_key}"
+        )
 
     async def fetch_data(self) -> WavespaApiResults:
         """Fetch the latest data for all devices.
@@ -509,6 +535,12 @@ class WavespaApi:
 
         People have a habit of simply copying & pasting to online communities without
         considering whether any of that information could be abused.
+
+        product_key is deliberately left intact. It identifies the product
+        rather than the unit - every spa of the same model shares it, and
+        Gizwits serves it without authentication - so masking it protected
+        nobody while hiding the one field that says which datapoint layout a
+        spa uses. did, mac and passcode do identify the unit, and stay masked.
         """
 
         # Do all this in a safe way in case the response isn't as expected
@@ -519,8 +551,6 @@ class WavespaApi:
                 device["did"] = "*" * len(did)
             if (mac := device.get("passcode")) is not None:
                 device["passcode"] = "*" * len(mac)
-            if (mac := device.get("product_key")) is not None:
-                device["product_key"] = "*" * len(mac)
             if (mac := device.get("mac")) is not None:
                 device["mac"] = "*" * len(mac)
 

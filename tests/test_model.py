@@ -132,6 +132,18 @@ class TestPercentFilter:
         assert _status(Time_filter=0).percent_filter == 100
 
     def test_empty(self) -> None:
+        """10080 minutes is seven days of filtering, and where the counter
+        stops - observed on a real spa, twice, fifteen minutes apart with the
+        pump running and Overtime_filter raised.
+
+        Pinned because the product definition says max 10200, and believing
+        that left this sensor reporting 1% on a filter the spa had already
+        declared expired.
+        """
+        assert _status(Time_filter=10080).percent_filter == 0
+
+    def test_the_definitions_ceiling_is_not_the_service_life(self) -> None:
+        """Past the end is still empty rather than negative."""
         assert _status(Time_filter=10200).percent_filter == 0
 
     def test_observed_device_value(self) -> None:
@@ -140,9 +152,40 @@ class TestPercentFilter:
         Confirms the direction with a value from hardware rather than only the
         two endpoints: a small raw value is a nearly new filter, so it reports
         nearly full life. If the counter were a countdown this would be a
-        nearly exhausted filter reporting 99%.
+        nearly exhausted filter reporting almost nothing.
         """
-        assert _status(Time_filter=22).percent_filter == 99
+        assert _status(Time_filter=22).percent_filter == 100
+
+    def test_it_agrees_with_the_manufacturers_app(self) -> None:
+        """The spa's own app read 98% at Time_filter=159, and 99% shortly
+        before at a count in the 140s.
+
+        Those two readings are what fix the rounding. Truncating changes at
+        101 and would have said 98 for both; rounding up holds 99 until 202
+        and would have said 99 for both. Only nearest, which changes at 152,
+        fits the pair.
+        """
+        assert _status(Time_filter=159).percent_filter == 98
+        assert _status(Time_filter=145).percent_filter == 99
+
+    def test_a_just_reset_filter_is_full(self) -> None:
+        """The counter ticks within a minute of a reset, and a filter changed
+        sixty seconds ago is not 99% of a filter. This is what prompted
+        looking at the rounding at all."""
+        assert _status(Time_filter=1).percent_filter == 100
+        assert _status(Time_filter=50).percent_filter == 100
+
+    def test_zero_percent_arrives_slightly_before_the_spa_says_so(self) -> None:
+        """0% is reached about fifty minutes before Overtime_filter is raised.
+
+        A knowing trade: rounding up would keep the two exactly aligned, but
+        it disagrees with the manufacturer's app, and the app is what the user
+        compares against. Expiry is reported properly by the Alerts and Active
+        alert sensors, so nothing depends on this being the signal.
+        """
+        assert _status(Time_filter=10029).percent_filter == 1
+        assert _status(Time_filter=10030).percent_filter == 0
+        assert _status(Time_filter=10080).percent_filter == 0
 
     def test_missing_is_none(self) -> None:
         assert _status().percent_filter is None
@@ -157,6 +200,51 @@ class TestPercentFilter:
     def test_clamped_beyond_range(self) -> None:
         assert _status(Time_filter=99999).percent_filter == 0
         assert _status(Time_filter=-5).percent_filter == 100
+
+
+class TestFilterMinutesRemaining:
+    """Filtering time left, which is what someone deciding whether to order a
+    new cartridge actually wants to know.
+
+    Time of *filtering*, not time from now: the counter only advances while
+    the pump runs.
+    """
+
+    def test_a_fresh_filter_has_a_full_life(self) -> None:
+        """10080 minutes, which is seven days exactly."""
+        assert _status(Time_filter=0).filter_minutes_remaining == 10080.0
+        assert _status(Time_filter=0).filter_minutes_remaining == 7 * 24 * 60
+
+    def test_an_expired_filter_has_nothing_left(self) -> None:
+        assert _status(Time_filter=10080).filter_minutes_remaining == 0
+
+    def test_past_expiry_does_not_go_negative(self) -> None:
+        """The counter stops at 10080, but a spa that reported more should
+        not produce a filter with time owed on it."""
+        assert _status(Time_filter=10200).filter_minutes_remaining == 0
+
+    def test_a_part_used_filter(self) -> None:
+        """Half the counter spent is half the life left."""
+        assert _status(Time_filter=5040).filter_minutes_remaining == 5040.0
+
+    def test_a_count_is_a_minute(self) -> None:
+        """Measured on a live spa: 113 counts in 6759 seconds, 59.8s each.
+
+        Pinned because an earlier note put the tick at 65 seconds, which made
+        a full filter 182 hours rather than the 168 that 10080 minutes plainly
+        is. If that figure ever comes back, this fails.
+        """
+        assert _status(Time_filter=1000).filter_minutes_remaining == 10080 - 1000
+
+    def test_missing_is_none(self) -> None:
+        """Not knowing is not the same as nothing left."""
+        assert _status().filter_minutes_remaining is None
+
+    def test_unparsable_is_none_not_raise(self) -> None:
+        assert _status(Time_filter="unknown").filter_minutes_remaining is None
+
+    def test_string_value_is_coerced(self) -> None:
+        assert _status(Time_filter="10080").filter_minutes_remaining == 0
 
 
 class TestIsHeatingValueCoercion:

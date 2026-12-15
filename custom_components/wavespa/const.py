@@ -28,3 +28,15 @@ CONF_FILTER_WATTS = "filter_watts"
 DEFAULT_HEATER_WATTS = 1800
 DEFAULT_BUBBLES_WATTS = 600
 DEFAULT_FILTER_WATTS = 50
+
+# Options: the spa's address on the local network. Empty means the LAN
+# transport is off and the integration behaves exactly as it always has -
+# local control is opt-in, because it needs a fixed address the user has to
+# arrange (a DHCP reservation) and a wrong one would just log failures.
+CONF_LAN_HOST = "lan_host"
+
+# A transient tick-box on the options form, never stored. Discovery only runs
+# when it is asked for: a broadcast sweep takes seconds, and doing it whenever
+# the form opens would charge that to every user who never wanted local
+# control, along with network traffic they did not ask a settings page for.
+CONF_SEARCH_FOR_SPA = "search_for_spa"

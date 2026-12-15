@@ -198,6 +198,35 @@ class TestResponseRelease:
         context.__aexit__.assert_awaited_once()
 
 
+class TestGetDatapointDefinition:
+    """The product definition the LAN transport decodes payloads with."""
+
+    async def test_requests_the_definition_for_the_product(self) -> None:
+        api = _api(_response(json_body={"product_key": "abc", "entities": []}))
+
+        result = await api.get_datapoint_definition("abc")
+
+        assert result == {"product_key": "abc", "entities": []}
+        assert _session(api).get.call_args.args[0] == (
+            "http://api/app/datapoint?product_key=abc"
+        )
+
+    async def test_uses_the_accounts_regional_host(self) -> None:
+        """Not api.gizwits.com, whose TLS chain does not validate."""
+        api = _api(_response(json_body={}))
+
+        await api.get_datapoint_definition("abc")
+
+        assert _session(api).get.call_args.args[0].startswith("http://api/")
+
+    async def test_an_error_response_raises(self) -> None:
+        """A failed fetch must not read as a product with no datapoints."""
+        api = _api(_response(ok=False, json_body={"error_code": 9004}))
+
+        with pytest.raises(WavespaTokenInvalidException):
+            await api.get_datapoint_definition("abc")
+
+
 class TestGetUserToken:
     """Login, the one call made before an API instance exists."""
 
@@ -270,6 +299,26 @@ class TestRefreshBindings:
         assert api.devices["did123"].ws_host == "eu.example.com"
         assert api.devices["did123"].ws_port == 1234
 
+    async def test_product_key_is_captured(self) -> None:
+        """The lookup key for the datapoint definition the LAN decodes with."""
+        binding = dict(self._BINDING) | {"product_key": "747be354e00449e7"}
+        api = _api(_response(json_body={"devices": [binding]}))
+
+        await api.refresh_bindings()
+
+        assert api.devices["did123"].product_key == "747be354e00449e7"
+
+    async def test_a_missing_product_key_does_not_fail_setup(self) -> None:
+        """Only the LAN needs it, so its absence must cost local control and
+        nothing else - the cloud transport works without it."""
+        api = _api(_response(json_body={"devices": [dict(self._BINDING)]}))
+
+        await api.refresh_bindings()
+
+        device = api.devices["did123"]
+        assert device.product_key == ""
+        assert device.device_type is WavespaDeviceType.WAVESPA_EU
+
     async def test_refresh_replaces_the_previous_map(self) -> None:
         """A device that disappears from the account stops being tracked."""
         api = _api(_response(json_body={"devices": [dict(self._BINDING)]}))
@@ -304,8 +353,19 @@ class TestSanitizeBindingsResponse:
         result = WavespaApi._sanitize_bindings_response(self._RAW)
 
         device = result["devices"][0]
-        for field in ("did", "mac", "passcode", "product_key"):
+        for field in ("did", "mac", "passcode"):
             assert set(device[field]) == {"*"}, f"{field} was not masked"
+
+    def test_product_key_is_not_masked(self) -> None:
+        """It identifies the model, not the unit.
+
+        Every spa of the same model shares it and Gizwits serves it without
+        authentication, so masking it protected nobody while hiding the one
+        field that says which datapoint layout a spa uses.
+        """
+        result = WavespaApi._sanitize_bindings_response(self._RAW)
+
+        assert result["devices"][0]["product_key"] == "product-key-value"
 
     def test_no_secret_survives(self) -> None:
         import json
@@ -316,7 +376,6 @@ class TestSanitizeBindingsResponse:
             "device-identifier",
             "AABBCCDDEEFF",
             "secret-passcode",
-            "product-key-value",
         ):
             assert secret not in blob
 

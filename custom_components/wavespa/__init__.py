@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from logging import getLogger
-from time import time
+from time import monotonic, time
 
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
@@ -12,9 +13,14 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from homeassistant.components import network
+
+from .lan import CodecError, DatapointSchema, GizwitsLanSession
+from .lan.discovery import async_discover
 from .const import (
     CONF_API_ROOT,
     CONF_API_ROOT_EU,
+    CONF_LAN_HOST,
     CONF_UID,
     CONF_USER_TOKEN,
     CONF_USER_TOKEN_EXPIRY,
@@ -68,12 +74,174 @@ def _async_remove_obsolete_entities(
         registry.async_remove(registry_entry.entity_id)
 
 
+# How long to wait between attempts at the product's datapoint definition.
+# It is fetched from the cloud, so the usual reason for failing is that the
+# network is not ready yet. Escalating, then holding at the last value for as
+# long as the entry is loaded: one request a quarter of an hour costs nothing,
+# and there is no attempt count after which the answer changes, so giving up
+# would only put us back to needing a manual reload the user has no reason to
+# think of.
+_DEFINITION_RETRY_DELAYS = (30, 60, 300, 900)
+
+# Retrying for as long as the entry is loaded means a failure that never
+# clears would otherwise warn every fifteen minutes for as long as Home
+# Assistant runs, which teaches the user to scroll past the log rather than to
+# fix the cause. The first failure is always reported; after that, hourly.
+_DEFINITION_RETRY_LOG_INTERVAL = 3600
+
+
 _PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.CLIMATE,
     Platform.SENSOR,
     Platform.SWITCH,
 ]
+
+
+async def _async_setup_lan(
+    hass: HomeAssistant,
+    entry: WavespaConfigEntry,
+    coordinator: WavespaUpdateCoordinator,
+    api: WavespaApi,
+) -> None:
+    """Start a local-network session if one is configured and possible.
+
+    Opt-in and best-effort throughout: every way this can fail leaves the
+    cloud transport running and logs why, because local access is an
+    enhancement and losing it must never cost the user their spa entities.
+
+    Confirmed against real hardware that the LAN announces state changes
+    unprompted, so this feeds the same cache the WebSocket does rather than
+    needing a polling design of its own.
+    """
+    host = str(entry.options.get(CONF_LAN_HOST) or "").strip()
+    if not host:
+        _LOGGER.debug("No LAN host configured, local access is off")
+        return
+
+    if len(api.devices) != 1:
+        # A single configured address cannot be attributed to one of several
+        # spas, and guessing would show one spa's readings on another - a far
+        # worse outcome than simply not offering local access. Multi-spa
+        # support needs discovery, which can match a device by its DID.
+        _LOGGER.warning(
+            "LAN host is configured but the account has %d devices; local "
+            "access supports one and has been left off",
+            len(api.devices),
+        )
+        return
+
+    device_id, device = next(iter(api.devices.items()))
+
+    if not device.product_key:
+        _LOGGER.warning(
+            "No product_key for device %s, so its datapoint layout cannot be "
+            "fetched; local access is off",
+            device_id,
+        )
+        return
+
+    async def resolve_address() -> str | None:
+        """Find this spa on the network again after it stops answering.
+
+        Matching is by DID, which the discovery reply carries and which is the
+        same identifier the cloud uses as `device_id` - verified against a real
+        account rather than assumed. That is what makes this safe: the address
+        is only adopted if the device answering to it is demonstrably the same
+        spa, never merely the only one that replied.
+        """
+        broadcasts = await network.async_get_ipv4_broadcast_addresses(hass)
+        found = await async_discover([str(address) for address in broadcasts])
+        for spa in found:
+            if spa.did == device_id:
+                return spa.address
+        return None
+
+    async def run_lan() -> None:
+        """Fetch the datapoint definition, then serve the session with it.
+
+        The fetch is retried rather than attempted once at setup. A transient
+        failure - Home Assistant starting before the network is ready, a brief
+        API outage - used to switch local access off for the entire life of the
+        config entry, recoverable only by a reload the user had no reason to
+        think of, because the integration carries on over the cloud and
+        nothing looks wrong.
+
+        Deliberately not ConfigEntryNotReady: that would retry the whole entry
+        and take the cloud transport down with it, over a fetch that only
+        local access needs.
+
+        There is no attempt limit. A definition endpoint that is unreachable
+        for two hours is not more permanently broken than one unreachable for
+        one, so any ceiling only decides how long an outage has to last before
+        the user is silently back to needing a reload.
+        """
+        attempt = 0
+        last_warned: float | None = None
+
+        while True:
+            attempt += 1
+            try:
+                definition = await api.get_datapoint_definition(device.product_key)
+                schema = DatapointSchema(definition)
+                session = GizwitsLanSession(
+                    host,
+                    schema,
+                    coordinator.handle_lan_update,
+                    connect_callback=coordinator.set_lan_active,
+                    disconnect_callback=coordinator.handle_lan_disconnect,
+                    address_resolver=resolve_address,
+                )
+            except CodecError as err:
+                # The product's definition cannot drive our entities - a
+                # different model, or a renamed datapoint. Permanent, so
+                # retrying would only get the same answer again.
+                _LOGGER.warning("Local access is not available for this spa: %s", err)
+                return
+            except Exception as err:  # pylint: disable=broad-except
+                delay = _DEFINITION_RETRY_DELAYS[
+                    min(attempt, len(_DEFINITION_RETRY_DELAYS)) - 1
+                ]
+                now = monotonic()
+                if (
+                    last_warned is None
+                    or now - last_warned >= _DEFINITION_RETRY_LOG_INTERVAL
+                ):
+                    last_warned = now
+                    _LOGGER.warning(
+                        "Could not set up local access (attempt %d): %s. Retrying "
+                        "in %d seconds, and every %d seconds after that; the "
+                        "cloud transport is unaffected, and further failures are "
+                        "logged once an hour",
+                        attempt,
+                        err,
+                        delay,
+                        _DEFINITION_RETRY_DELAYS[-1],
+                    )
+                else:
+                    _LOGGER.debug(
+                        "Local access attempt %d failed: %s. Retrying in %d seconds",
+                        attempt,
+                        err,
+                        delay,
+                    )
+                await asyncio.sleep(delay)
+                continue
+
+            coordinator.set_lan_device(device_id)
+            coordinator.lan = session
+            _LOGGER.debug("LAN session to %s starting for device %s", host, device_id)
+            await session.async_run()
+            return
+
+    # Tracked, so HA cancels it on unload. An untracked task would keep
+    # reconnecting after a reload and hold one of the spa's few connection
+    # slots for a session nothing is listening to.
+    entry.async_create_background_task(
+        hass,
+        run_lan(),
+        f"{DOMAIN}-{entry.entry_id}-lan",
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> bool:
@@ -200,6 +368,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> b
 
     coordinator.websocket = ws_client
 
+    await _async_setup_lan(hass, entry, coordinator, api)
+
     _async_remove_obsolete_entities(hass, entry)
 
     entry.runtime_data = coordinator
@@ -221,6 +391,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: WavespaConfigEntry) -> 
     if coordinator.websocket is not None:
         await coordinator.websocket.disconnect()
         _LOGGER.debug("WebSocket client disconnected")
+
+    # Close the LAN session explicitly rather than relying on the background
+    # task being cancelled. The spa has a small fixed pool of connection slots
+    # and reclaims one only on a clean close or a timeout, so a reload that
+    # abandoned the socket would burn a slot each time.
+    if coordinator.lan is not None:
+        await coordinator.lan.disconnect()
+        _LOGGER.debug("LAN session disconnected")
 
     unload_ok: bool = await hass.config_entries.async_unload_platforms(
         entry, _PLATFORMS

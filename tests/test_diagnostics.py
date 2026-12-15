@@ -4,6 +4,7 @@ The point of the download is the raw attr dictionary, so these check that the
 attrs survive verbatim while credentials and identifiers do not.
 """
 
+import json
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -15,6 +16,7 @@ from custom_components.wavespa.const import (
 from custom_components.wavespa.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.wavespa.lan.session import ModuleInfo
 from custom_components.wavespa.wavespa.api import WavespaApiResults
 from custom_components.wavespa.wavespa.model import WavespaDevice, WavespaDeviceStatus
 
@@ -39,6 +41,7 @@ def _make_entry() -> MagicMock:
         wifi_soft_version="2.0",
         wifi_hard_version="2.1",
         is_online=True,
+        product_key="747be354e00449e799883a966d0c9cbd",
     )
     coordinator = MagicMock()
     coordinator.api.devices = {"did123456": device}
@@ -48,6 +51,11 @@ def _make_entry() -> MagicMock:
     coordinator.last_update_success = True
     coordinator.websocket.is_connected = True
     coordinator.last_websocket_update = MagicMock(return_value=None)
+    coordinator.lan.is_connected = True
+    coordinator.lan.module_info = ModuleInfo(
+        module="ESP826", hardware_id="0402003A", product_key="pk-value"
+    )
+    coordinator.last_lan_update = MagicMock(return_value=None)
 
     entry = MagicMock()
     entry.version = 2
@@ -133,6 +141,73 @@ class TestContent:
 
         diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
         assert diag["coordinator"]["websocket_connected"] is None
+
+    async def test_product_key_is_reported_in_full(self) -> None:
+        """It identifies the model, not the spa, and it is what decides how a
+        status payload is decoded - the most useful field in a report that
+        local control shows wrong values or none."""
+        diag = await _diag()
+
+        assert diag["devices"][0]["product_key"] == ("747be354e00449e799883a966d0c9cbd")
+
+    async def test_lan_state_is_reported(self) -> None:
+        diag = await _diag()
+        assert diag["coordinator"]["lan_connected"] is True
+
+    async def test_handles_no_lan_session(self) -> None:
+        """None distinguishes local control being off from it failing to
+        connect, which are different bugs."""
+        entry = _make_entry()
+        entry.runtime_data.lan = None
+
+        diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
+        assert diag["coordinator"]["lan_connected"] is None
+
+    async def test_module_info_is_reported(self) -> None:
+        """The only route to the hardware id when discovery cannot run, which
+        is every containerised Home Assistant."""
+        diag = await _diag()
+
+        assert diag["coordinator"]["lan_module"] == {
+            "module": "ESP826",
+            "hardware_id": "0402003A",
+            "product_key": "pk-value",
+        }
+
+    async def test_module_info_absent_when_not_read(self) -> None:
+        """It is best-effort, so the dump must cope with never having it."""
+        entry = _make_entry()
+        entry.runtime_data.lan.module_info = None
+
+        diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+        assert diag["coordinator"]["lan_module"] is None
+
+    async def test_module_info_absent_without_a_session(self) -> None:
+        entry = _make_entry()
+        entry.runtime_data.lan = None
+
+        diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+        assert diag["coordinator"]["lan_module"] is None
+
+    async def test_the_lan_host_is_redacted(self) -> None:
+        """Not a credential, but it describes the user's own network and the
+        options blob is dumped whole."""
+        entry = _make_entry()
+        entry.options = {"lan_host": "192.0.2.10"}
+
+        diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+        assert "192.0.2.10" not in json.dumps(diag)
+
+    async def test_last_lan_update_is_reported(self) -> None:
+        entry = _make_entry()
+        entry.runtime_data.last_lan_update.return_value = 1_700_000_000.0
+
+        diag = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+        assert diag["devices"][0]["last_lan_update"] == "2023-11-14T22:13:20+00:00"
 
 
 class TestLastWebsocketUpdate:
